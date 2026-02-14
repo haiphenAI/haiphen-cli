@@ -20,6 +20,7 @@ import (
 	"github.com/haiphen/haiphen-cli/internal/audit"
 	"github.com/haiphen/haiphen-cli/internal/auth"
 	"github.com/haiphen/haiphen-cli/internal/config"
+	"github.com/haiphen/haiphen-cli/internal/gate"
 	"github.com/haiphen/haiphen-cli/internal/server"
 	"github.com/haiphen/haiphen-cli/internal/shell"
 	"github.com/haiphen/haiphen-cli/internal/store"
@@ -120,6 +121,16 @@ func main() {
 					"This command requires admin privileges.\n"+
 						"  Your account (%s) is not authorized.\n"+
 						"  Contact jude@haiphen.io for access.", role.Email)
+			}
+		}
+
+		// Remote usage gate
+		if gateKey, ok := cmd.Annotations["gate"]; ok {
+			tok, _ := st.LoadToken()
+			if tok != nil && tok.AccessToken != "" {
+				if err := gate.Check(cfg.APIOrigin, tok.AccessToken, cmd.CommandPath(), gateKey); err != nil {
+					return err
+				}
 			}
 		}
 

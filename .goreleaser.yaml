@@ -2,6 +2,9 @@ version: 2
 
 project_name: haiphen
 
+github_attestations:
+  enabled: true
+
 before:
   hooks:
     - go mod tidy

@@ -65,7 +65,7 @@ func cmdProspectList(cfg *config.Config, st store.Store) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:         "list",
 		Short:       "List prospect leads with optional filters",
-		Annotations: map[string]string{"tier": "free"},
+		Annotations: map[string]string{"tier": "free", "gate": "prospect"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			token, err := requireToken(st)
 			if err != nil {
@@ -173,7 +173,7 @@ func cmdProspectGet(cfg *config.Config, st store.Store) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:         "get <lead_id>",
 		Short:       "Get full detail for a prospect lead",
-		Annotations: map[string]string{"tier": "free"},
+		Annotations: map[string]string{"tier": "free", "gate": "prospect"},
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			token, err := requireToken(st)
@@ -208,7 +208,7 @@ func cmdProspectAnalyze(cfg *config.Config, st store.Store) *cobra.Command {
 		Use:         "analyze <lead_id>",
 		Short:       "Trigger Haiphen analysis on a prospect lead",
 		Long:        "Trigger Haiphen analysis on a prospect lead\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
-		Annotations: map[string]string{"tier": "pro", "audit": "1"},
+		Annotations: map[string]string{"tier": "pro", "audit": "1", "gate": "prospect"},
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			token, err := requireToken(st)
@@ -246,7 +246,7 @@ func cmdProspectOutreach(cfg *config.Config, st store.Store) *cobra.Command {
 		Use:         "outreach <lead_id>",
 		Short:       "Draft infrastructure advisory outreach for a lead",
 		Long:        "Draft infrastructure advisory outreach for a lead\n\nRequires: Admin access",
-		Annotations: map[string]string{"tier": "admin", "audit": "1"},
+		Annotations: map[string]string{"tier": "admin", "audit": "1", "gate": "prospect"},
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			token, err := requireToken(st)
@@ -1139,7 +1139,7 @@ func cmdProspectPipeline(cfg *config.Config, st store.Store) *cobra.Command {
 		Use:         "pipeline",
 		Short:       "Run full prospect pipeline: crawl, investigate, draft outreach",
 		Long:        "Run full prospect pipeline: crawl, investigate, draft outreach\n\nRequires: Admin access",
-		Annotations: map[string]string{"tier": "admin", "audit": "1"},
+		Annotations: map[string]string{"tier": "admin", "audit": "1", "gate": "prospect"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			token, err := requireToken(st)
 			if err != nil {
@@ -1356,7 +1356,7 @@ func cmdProspectTargetList(cfg *config.Config, st store.Store) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:         "list",
 		Short:       "List prospect targets",
-		Annotations: map[string]string{"tier": "free"},
+		Annotations: map[string]string{"tier": "free", "gate": "prospect"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			token, err := requireToken(st)
 			if err != nil {
@@ -1578,7 +1578,7 @@ func cmdProspectReport(cfg *config.Config, st store.Store) *cobra.Command {
 		Use:         "report <target_name_or_id>",
 		Short:       "Generate a LaTeX research report for a target company",
 		Long:        "Generate a LaTeX research report for a target company\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
-		Annotations: map[string]string{"tier": "pro"},
+		Annotations: map[string]string{"tier": "pro", "gate": "prospect"},
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			token, err := requireToken(st)
