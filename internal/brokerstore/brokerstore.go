@@ -11,11 +11,14 @@ import (
 
 // Credentials holds the encrypted broker API credentials.
 type Credentials struct {
-	APIKey      string `json:"api_key"`
-	APISecret   string `json:"api_secret"`
-	AccountID   string `json:"account_id,omitempty"`
-	TOTPSecret  string `json:"totp_secret,omitempty"`
-	ConnectedAt string `json:"connected_at"`
+	APIKey           string `json:"api_key"`
+	APISecret        string `json:"api_secret"`
+	AccountID        string `json:"account_id,omitempty"`
+	TOTPSecret       string `json:"totp_secret,omitempty"`
+	ConnectedAt      string `json:"connected_at"`
+	OAuthToken       string `json:"oauth_token,omitempty"`
+	OAuthTokenSecret string `json:"oauth_token_secret,omitempty"`
+	OAuthExpiry      string `json:"oauth_expiry,omitempty"`
 }
 
 // Store manages encrypted broker credentials per profile and broker.

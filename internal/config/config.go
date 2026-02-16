@@ -33,6 +33,9 @@ type Config struct {
 	BrokerDailyLossLimit float64 `json:"broker_daily_loss_limit"`
 	BrokerConfirmOrders  bool    `json:"broker_confirm_orders"`
 
+	// Active broker name (e.g. "alpaca", "etrade")
+	ActiveBroker string `json:"active_broker,omitempty"`
+
 	// Signal daemon safety defaults
 	SignalMaxTriggersPerHour  int `json:"signal_max_triggers_per_hour"`
 	SignalMaxOrdersPerSession int `json:"signal_max_orders_per_session"`
@@ -47,6 +50,7 @@ type safetySnapshot struct {
 	BrokerMaxOrderValue       float64 `json:"broker_max_order_value"`
 	BrokerDailyLossLimit      float64 `json:"broker_daily_loss_limit"`
 	BrokerConfirmOrders       bool    `json:"broker_confirm_orders"`
+	ActiveBroker              string  `json:"active_broker,omitempty"`
 	SignalMaxTriggersPerHour  int     `json:"signal_max_triggers_per_hour"`
 	SignalMaxOrdersPerSession int     `json:"signal_max_orders_per_session"`
 	SessionMaxAgeHours        int     `json:"session_max_age_hours"`
@@ -74,6 +78,7 @@ func (c *Config) Save() error {
 		BrokerMaxOrderValue:       c.BrokerMaxOrderValue,
 		BrokerDailyLossLimit:      c.BrokerDailyLossLimit,
 		BrokerConfirmOrders:       c.BrokerConfirmOrders,
+		ActiveBroker:              c.ActiveBroker,
 		SignalMaxTriggersPerHour:  c.SignalMaxTriggersPerHour,
 		SignalMaxOrdersPerSession: c.SignalMaxOrdersPerSession,
 		SessionMaxAgeHours:        c.SessionMaxAgeHours,
@@ -113,6 +118,9 @@ func LoadFromDisk(profile string) *Config {
 		cfg.BrokerDailyLossLimit = snap.BrokerDailyLossLimit
 	}
 	cfg.BrokerConfirmOrders = snap.BrokerConfirmOrders
+	if snap.ActiveBroker != "" {
+		cfg.ActiveBroker = snap.ActiveBroker
+	}
 	if snap.SignalMaxTriggersPerHour > 0 {
 		cfg.SignalMaxTriggersPerHour = snap.SignalMaxTriggersPerHour
 	}

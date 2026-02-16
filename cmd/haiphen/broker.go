@@ -15,6 +15,7 @@ import (
 	_ "github.com/haiphen/haiphen-cli/internal/broker/alpaca"
 	_ "github.com/haiphen/haiphen-cli/internal/broker/blackstone"
 	"github.com/haiphen/haiphen-cli/internal/broker/credflow"
+	_ "github.com/haiphen/haiphen-cli/internal/broker/etrade"
 	_ "github.com/haiphen/haiphen-cli/internal/broker/fidelity"
 	_ "github.com/haiphen/haiphen-cli/internal/broker/ibkr"
 	_ "github.com/haiphen/haiphen-cli/internal/broker/merrilllynch"
@@ -60,26 +61,58 @@ func loadBroker(cfg *config.Config) (broker.Broker, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Try alpaca first (only supported broker).
-	creds, err := bs.Load("alpaca")
-	if err != nil {
-		return nil, err
-	}
-	if creds == nil {
-		return nil, fmt.Errorf("no broker configured; run `haiphen broker init`")
+
+	// Determine broker scan order: active broker first, then known brokers.
+	brokerNames := []string{"etrade", "alpaca"}
+	if cfg.ActiveBroker != "" {
+		brokerNames = []string{cfg.ActiveBroker}
 	}
 
-	b, err := broker.New("alpaca", creds.APIKey, creds.APISecret)
-	if err != nil {
-		return nil, err
+	for _, name := range brokerNames {
+		creds, err := bs.Load(name)
+		if err != nil {
+			continue
+		}
+		if creds == nil {
+			continue
+		}
+		b, err := broker.New(name, creds.APIKey, creds.APISecret)
+		if err != nil {
+			continue
+		}
+		return b, nil
 	}
-	return b, nil
+	return nil, fmt.Errorf("no broker configured; run `haiphen broker init`")
+}
+
+// activeBrokerName returns the broker name from config or detects it from stored credentials.
+func activeBrokerName(cfg *config.Config) string {
+	if cfg.ActiveBroker != "" {
+		return cfg.ActiveBroker
+	}
+	bs, err := brokerstore.New(cfg.Profile)
+	if err != nil {
+		return "alpaca"
+	}
+	for _, name := range []string{"etrade", "alpaca"} {
+		if bs.Exists(name) {
+			return name
+		}
+	}
+	return "alpaca"
 }
 
 func connectBroker(ctx context.Context, cfg *config.Config) (broker.Broker, error) {
 	b, err := loadBroker(cfg)
 	if err != nil {
 		return nil, err
+	}
+	// For E-Trade, set profile so Connect can persist refreshed tokens.
+	if b.Name() == "etrade" {
+		type profileSetter interface{ SetProfile(string) }
+		if ps, ok := b.(profileSetter); ok {
+			ps.SetProfile(cfg.Profile)
+		}
 	}
 	if err := b.Connect(ctx); err != nil {
 		return nil, err
@@ -105,6 +138,7 @@ type brokerOption struct {
 
 var brokerOptions = []brokerOption{
 	{"Alpaca (Paper Trading)", "alpaca", true},
+	{"E-Trade (Sandbox)", "etrade", true},
 	{"Charles Schwab", "schwab", false},
 	{"Interactive Brokers", "ibkr", false},
 	{"Fidelity", "fidelity", false},
@@ -172,23 +206,42 @@ func cmdBrokerInit(cfg *config.Config, _ store.Store) *cobra.Command {
 				return nil
 			}
 
+			// E-Trade: show setup guide before credential collection.
+			if selected.Registry == "etrade" {
+				fmt.Println()
+				fmt.Println(tui.C(tui.Bold, "E-Trade API Setup:"))
+				fmt.Println("  1. Visit https://developer.etrade.com and create an account")
+				fmt.Println("  2. Create a new application to get your Consumer Key and Secret")
+				fmt.Println("  3. Your sandbox credentials work at apisb.etrade.com")
+				fmt.Println()
+				fmt.Println("  Need help? Visit https://developer.etrade.com/getting-started")
+				fmt.Println()
+			}
+
 			// Collect credentials via browser or terminal.
 			var apiKey, apiSecret string
+			keyLabel := "API Key ID"
+			secretLabel := "Secret Key"
+			if selected.Registry == "etrade" {
+				keyLabel = "Consumer Key"
+				secretLabel = "Consumer Secret"
+			}
+
 			if useTerminal {
 				fmt.Println()
-				apiKey, err = tui.SecretInput("Enter your Alpaca API key ID: ")
+				apiKey, err = tui.SecretInput(fmt.Sprintf("Enter your %s %s: ", selected.Label, keyLabel))
 				if err != nil {
 					return err
 				}
 				if apiKey == "" {
-					return fmt.Errorf("API key cannot be empty")
+					return fmt.Errorf("%s cannot be empty", keyLabel)
 				}
-				apiSecret, err = tui.SecretInput("Enter your Alpaca secret key:  ")
+				apiSecret, err = tui.SecretInput(fmt.Sprintf("Enter your %s %s: ", selected.Label, secretLabel))
 				if err != nil {
 					return err
 				}
 				if apiSecret == "" {
-					return fmt.Errorf("API secret cannot be empty")
+					return fmt.Errorf("%s cannot be empty", secretLabel)
 				}
 			} else {
 				fmt.Println()
@@ -203,12 +256,25 @@ func cmdBrokerInit(cfg *config.Config, _ store.Store) *cobra.Command {
 				apiSecret = result.APISecret
 			}
 
-			sp := tui.NewSpinner(fmt.Sprintf("Connecting to %s paper trading...", selected.Label))
+			sp := tui.NewSpinner(fmt.Sprintf("Connecting to %s...", selected.Label))
 
 			b, err := broker.New(selected.Registry, apiKey, apiSecret)
 			if err != nil {
 				sp.Fail("Failed to create broker")
 				return err
+			}
+
+			// For E-Trade, set profile before Connect so OAuth tokens can be persisted.
+			if selected.Registry == "etrade" {
+				type profileSetter interface{ SetProfile(string) }
+				if ps, ok := b.(profileSetter); ok {
+					ps.SetProfile(cfg.Profile)
+				}
+				sp.Stop()
+				fmt.Println()
+				fmt.Println("Starting OAuth authorization flow...")
+				fmt.Println("A browser window will open for E-Trade authorization.")
+				fmt.Println()
 			}
 
 			if err := b.Connect(cmd.Context()); err != nil {
@@ -224,7 +290,11 @@ func cmdBrokerInit(cfg *config.Config, _ store.Store) *cobra.Command {
 
 			constraints, _ := b.ProbeConstraints(cmd.Context())
 
-			sp.Success(fmt.Sprintf("Connected to %s paper trading account", selected.Label))
+			if selected.Registry != "etrade" {
+				sp.Success(fmt.Sprintf("Connected to %s paper trading account", selected.Label))
+			} else {
+				fmt.Printf("%s Connected to %s sandbox account\n", tui.C(tui.Green, "✓"), selected.Label)
+			}
 			fmt.Println()
 
 			tui.TableRow(os.Stdout, "Account ID", acct.AccountID)
@@ -263,6 +333,10 @@ func cmdBrokerInit(cfg *config.Config, _ store.Store) *cobra.Command {
 			if err := bs.Save(selected.Registry, storeCreds); err != nil {
 				return fmt.Errorf("save credentials: %w", err)
 			}
+
+			// Set active broker.
+			cfg.ActiveBroker = selected.Registry
+			_ = cfg.Save()
 
 			fmt.Println()
 			fmt.Println(tui.C(tui.Green, "✓") + " Credentials encrypted and saved")
@@ -386,7 +460,7 @@ func cmdBrokerTrade(cfg *config.Config, _ store.Store) *cobra.Command {
 		Long:        "Submit a paper trade order\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
 		Annotations: map[string]string{"tier": "pro", "audit": "1"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireTOTP(cfg, "alpaca"); err != nil {
+			if err := requireTOTP(cfg, activeBrokerName(cfg)); err != nil {
 				return err
 			}
 
@@ -744,7 +818,7 @@ func cmdBrokerHalt(cfg *config.Config, _ store.Store) *cobra.Command {
 		Long:        "Kill switch — cancel ALL open orders immediately\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
 		Annotations: map[string]string{"tier": "pro", "audit": "1"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireTOTP(cfg, "alpaca"); err != nil {
+			if err := requireTOTP(cfg, activeBrokerName(cfg)); err != nil {
 				return err
 			}
 
@@ -1013,7 +1087,8 @@ func cmdBrokerDisconnect(cfg *config.Config, _ store.Store) *cobra.Command {
 		Long:        "Remove broker credentials\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
 		Annotations: map[string]string{"tier": "pro", "audit": "1"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireTOTP(cfg, "alpaca"); err != nil {
+			name := activeBrokerName(cfg)
+			if err := requireTOTP(cfg, name); err != nil {
 				return err
 			}
 
@@ -1022,12 +1097,20 @@ func cmdBrokerDisconnect(cfg *config.Config, _ store.Store) *cobra.Command {
 				return err
 			}
 
-			if !bs.Exists("alpaca") {
+			if !bs.Exists(name) {
 				fmt.Println("No broker credentials stored.")
 				return nil
 			}
 
-			ok, err := tui.Confirm("Remove stored Alpaca credentials?", false)
+			label := name
+			for _, opt := range brokerOptions {
+				if opt.Registry == name {
+					label = opt.Label
+					break
+				}
+			}
+
+			ok, err := tui.Confirm(fmt.Sprintf("Remove stored %s credentials?", label), false)
 			if err != nil {
 				return err
 			}
@@ -1036,8 +1119,12 @@ func cmdBrokerDisconnect(cfg *config.Config, _ store.Store) *cobra.Command {
 				return nil
 			}
 
-			if err := bs.Delete("alpaca"); err != nil {
+			if err := bs.Delete(name); err != nil {
 				return err
+			}
+			if cfg.ActiveBroker == name {
+				cfg.ActiveBroker = ""
+				_ = cfg.Save()
 			}
 
 			fmt.Printf("%s Broker credentials removed\n", tui.C(tui.Green, "✓"))

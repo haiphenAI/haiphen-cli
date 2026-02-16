@@ -36,7 +36,13 @@ func Collect(ctx context.Context, brokerName, displayName string) (*CollectResul
 	mux := http.NewServeMux()
 	got := make(chan CollectResult, 1)
 
-	formHTML := credentialFormHTML(displayName, addr.Port)
+	keyLabel, secretLabel := "API Key ID", "Secret Key"
+	keyPlaceholder := "PK..."
+	if brokerName == "etrade" {
+		keyLabel, secretLabel = "Consumer Key", "Consumer Secret"
+		keyPlaceholder = "Your consumer key"
+	}
+	formHTML := credentialFormHTMLWithLabels(displayName, addr.Port, keyLabel, secretLabel, keyPlaceholder)
 
 	mux.HandleFunc("/credentials", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -99,6 +105,10 @@ func Collect(ctx context.Context, brokerName, displayName string) (*CollectResul
 }
 
 func credentialFormHTML(displayName string, port int) string {
+	return credentialFormHTMLWithLabels(displayName, port, "API Key ID", "Secret Key", "PK...")
+}
+
+func credentialFormHTMLWithLabels(displayName string, port int, keyLabel, secretLabel, keyPlaceholder string) string {
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -130,9 +140,9 @@ button:disabled{opacity:.6;cursor:not-allowed}
   <h1>Connect %s</h1>
   <p class="subtitle">Enter your API credentials below</p>
   <form id="cred-form" autocomplete="off">
-    <label for="api_key">API Key ID</label>
-    <input type="password" id="api_key" name="api_key" placeholder="PK..." required autofocus>
-    <label for="api_secret">Secret Key</label>
+    <label for="api_key">%s</label>
+    <input type="password" id="api_key" name="api_key" placeholder="%s" required autofocus>
+    <label for="api_secret">%s</label>
     <input type="password" id="api_secret" name="api_secret" placeholder="Your secret key" required>
     <button type="submit" id="submit-btn">Connect</button>
   </form>
@@ -174,5 +184,5 @@ document.getElementById("cred-form").addEventListener("submit", async (e) => {
 });
 </script>
 </body>
-</html>`, displayName, displayName, port)
+</html>`, displayName, displayName, keyLabel, keyPlaceholder, secretLabel, port)
 }

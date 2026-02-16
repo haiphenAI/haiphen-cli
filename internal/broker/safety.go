@@ -37,14 +37,22 @@ func DefaultSafetyConfig() SafetyConfig {
 	}
 }
 
-// ValidateURL rejects any URL that does not contain "paper-api".
+// allowedSandboxHosts lists domains permitted for broker API requests.
 // Defense-in-depth: even if someone modifies the binary, this check
 // prevents any live trading endpoint from being reached.
+var allowedSandboxHosts = []string{
+	"paper-api",      // Alpaca paper trading
+	"apisb.etrade.com", // E-Trade sandbox
+}
+
+// ValidateURL rejects any URL that does not match a known sandbox host.
 func ValidateURL(url string) error {
-	if !strings.Contains(url, "paper-api") {
-		return fmt.Errorf("SAFETY VIOLATION: URL %q does not contain 'paper-api'; live trading is permanently disabled", url)
+	for _, host := range allowedSandboxHosts {
+		if strings.Contains(url, host) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("SAFETY VIOLATION: URL %q does not match any sandbox host; live trading is permanently disabled", url)
 }
 
 // ValidateAccountPaper rejects non-paper accounts.
