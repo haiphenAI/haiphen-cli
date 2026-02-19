@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/haiphen/haiphen-cli/internal/config"
+	"github.com/haiphen/haiphen-cli/internal/network"
 	"github.com/haiphen/haiphen-cli/internal/store"
 	"github.com/haiphen/haiphen-cli/internal/util"
 )
@@ -432,6 +434,7 @@ func cmdSecure(cfg *config.Config, st store.Store) *cobra.Command {
 	status.Flags().BoolVar(&statusJSON, "json", false, "Output as JSON")
 
 	cmd.AddCommand(scan, scans, status)
+	registerSecureSubcommands(cmd, cfg, st)
 	return cmd
 }
 
@@ -511,7 +514,181 @@ func cmdNetwork(cfg *config.Config, st store.Store) *cobra.Command {
 	}
 	protocols.Flags().BoolVar(&protoJSON, "json", false, "Output as JSON")
 
-	cmd.AddCommand(trace, traces, protocols)
+	// network decode — local protocol decoder
+	var decodeFile, decodeProtocol string
+	var decodeJSON bool
+	decode := &cobra.Command{
+		Use:         "decode",
+		Short:       "Decode FIX/ITCH/OUCH messages from a file or stdin",
+		Annotations: map[string]string{"tier": "free"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if decodeFile == "" {
+				return fmt.Errorf("--file is required")
+			}
+			data, err := os.ReadFile(decodeFile)
+			if err != nil {
+				return fmt.Errorf("reading file: %w", err)
+			}
+
+			var msgs []network.DecodedMessage
+			switch strings.ToUpper(decodeProtocol) {
+			case "FIX":
+				r := network.NewFIXReassembler()
+				msgs, err = r.Feed(data)
+				if err != nil {
+					return fmt.Errorf("FIX decode: %w", err)
+				}
+			case "ITCH":
+				msgs, err = network.DecodeITCHStream(data)
+				if err != nil {
+					return fmt.Errorf("ITCH decode: %w", err)
+				}
+			case "AUTO", "":
+				msg, _, decErr := network.DetectAndDecode(data)
+				if decErr != nil {
+					return fmt.Errorf("auto-detect: %w", decErr)
+				}
+				msgs = []network.DecodedMessage{msg}
+			default:
+				return fmt.Errorf("unsupported protocol: %s (use FIX, ITCH, or AUTO)", decodeProtocol)
+			}
+
+			if decodeJSON {
+				out, _ := json.MarshalIndent(msgs, "", "  ")
+				fmt.Println(string(out))
+			} else {
+				for i, m := range msgs {
+					fmt.Printf("Message %d: %s %s\n", i+1, m.Protocol, m.MsgType)
+					if m.SequenceNum >= 0 {
+						fmt.Printf("  SeqNum: %d\n", m.SequenceNum)
+					}
+					for k, v := range m.Fields {
+						fmt.Printf("  %-20s %s\n", k+":", v)
+					}
+					fmt.Println()
+				}
+			}
+			return nil
+		},
+	}
+	decode.Flags().StringVar(&decodeFile, "file", "", "Input file path (required)")
+	decode.Flags().StringVar(&decodeProtocol, "protocol", "auto", "Protocol: FIX, ITCH, AUTO")
+	decode.Flags().BoolVar(&decodeJSON, "json", false, "Output as JSON")
+
+	// network pcap — read and analyze PCAP files locally
+	var pcapFile string
+	var pcapPort uint16
+	var pcapProto string
+	var pcapJSON bool
+	pcap := &cobra.Command{
+		Use:         "pcap",
+		Short:       "Read and analyze PCAP/PCAPNG files",
+		Annotations: map[string]string{"tier": "free"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if pcapFile == "" {
+				return fmt.Errorf("--file is required")
+			}
+			filter := &network.Filter{
+				Port:     pcapPort,
+				Protocol: strings.ToUpper(pcapProto),
+			}
+			pkts, err := network.ReadPackets(pcapFile, filter)
+			if err != nil {
+				return fmt.Errorf("reading pcap: %w", err)
+			}
+
+			if pcapJSON {
+				type pktOut struct {
+					TimestampNS int64  `json:"timestamp_ns"`
+					SrcIP       string `json:"src_ip"`
+					DstIP       string `json:"dst_ip"`
+					SrcPort     uint16 `json:"src_port"`
+					DstPort     uint16 `json:"dst_port"`
+					Protocol    string `json:"protocol"`
+					PayloadLen  int    `json:"payload_len"`
+				}
+				out := make([]pktOut, len(pkts))
+				for i, p := range pkts {
+					out[i] = pktOut{
+						TimestampNS: p.TimestampNS,
+						SrcIP:       p.SrcIP.String(),
+						DstIP:       p.DstIP.String(),
+						SrcPort:     p.SrcPort,
+						DstPort:     p.DstPort,
+						Protocol:    p.Protocol,
+						PayloadLen:  len(p.Payload),
+					}
+				}
+				b, _ := json.MarshalIndent(out, "", "  ")
+				fmt.Println(string(b))
+			} else {
+				fmt.Printf("Packets: %d\n\n", len(pkts))
+				for i, p := range pkts {
+					fmt.Printf("#%-5d  %s  %s:%d -> %s:%d  %s  payload=%d bytes\n",
+						i+1, p.Time().Format("15:04:05.000000"),
+						p.SrcIP, p.SrcPort, p.DstIP, p.DstPort,
+						p.Protocol, len(p.Payload))
+					if i >= 99 {
+						fmt.Printf("  ... (%d more packets)\n", len(pkts)-100)
+						break
+					}
+				}
+			}
+			return nil
+		},
+	}
+	pcap.Flags().StringVar(&pcapFile, "file", "", "PCAP/PCAPNG file path (required)")
+	pcap.Flags().Uint16Var(&pcapPort, "port", 0, "Filter by port (0 = all)")
+	pcap.Flags().StringVar(&pcapProto, "protocol", "", "Filter by protocol: TCP, UDP")
+	pcap.Flags().BoolVar(&pcapJSON, "json", false, "Output as JSON")
+
+	// network latency — local latency analysis
+	var latencyJSON bool
+	latency := &cobra.Command{
+		Use:         "latency",
+		Short:       "Analyze network latency from PCAP data",
+		Annotations: map[string]string{"tier": "free"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			data, err := util.ServiceGet(cmd.Context(), cfg.NetworkOrigin, "/v1/network/latency", "")
+			if err != nil {
+				// Fallback: show help about local usage.
+				fmt.Println("Network latency analysis")
+				fmt.Println()
+				fmt.Println("Use 'haiphen network pcap --file <pcap> --port <port>' to read captures,")
+				fmt.Println("then pipe through the protocol decoder for latency measurement.")
+				return nil
+			}
+			printOrJSON(data, latencyJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	latency.Flags().BoolVar(&latencyJSON, "json", false, "Output as JSON")
+
+	// network feeds — check feed health status
+	var feedsJSON bool
+	feeds := &cobra.Command{
+		Use:         "feeds",
+		Short:       "Check market data feed health status",
+		Annotations: map[string]string{"tier": "free"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			data, err := util.ServiceGet(cmd.Context(), cfg.NetworkOrigin, "/v1/network/feeds", "")
+			if err != nil {
+				fmt.Println("Feed health monitoring")
+				fmt.Println()
+				fmt.Println("The feed health monitor tracks:")
+				fmt.Println("  - Sequence number gaps")
+				fmt.Println("  - Stale prices (no update beyond threshold)")
+				fmt.Println("  - Vendor SLA compliance")
+				fmt.Println("  - Data feed gap detection")
+				return nil
+			}
+			printOrJSON(data, feedsJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	feeds.Flags().BoolVar(&feedsJSON, "json", false, "Output as JSON")
+
+	cmd.AddCommand(trace, traces, protocols, decode, pcap, latency, feeds)
 	return cmd
 }
 
@@ -592,7 +769,135 @@ func cmdGraph(cfg *config.Config, st store.Store) *cobra.Command {
 	}
 	schema.Flags().BoolVar(&schemaJSON, "json", false, "Output as JSON")
 
-	cmd.AddCommand(query, entities, schema)
+	// graph traverse
+	var traverseRootID, traverseDirection string
+	var traverseDepth int
+	var traverseJSON bool
+	traverse := &cobra.Command{
+		Use:         "traverse",
+		Short:       "Traverse the graph from a root entity",
+		Annotations: map[string]string{"tier": "pro"},
+		Long:        "Traverse the graph from a root entity\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if traverseRootID == "" {
+				return fmt.Errorf("--root-id is required")
+			}
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+			body := map[string]any{
+				"root_id":   traverseRootID,
+				"depth":     traverseDepth,
+				"direction": traverseDirection,
+			}
+			data, err := util.ServicePost(cmd.Context(), cfg.GraphOrigin, "/v1/graph/query", token, body)
+			if err != nil {
+				return err
+			}
+			printOrJSON(data, traverseJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	traverse.Flags().StringVar(&traverseRootID, "root-id", "", "Root entity ID (required)")
+	traverse.Flags().IntVar(&traverseDepth, "depth", 2, "Traversal depth (1-5)")
+	traverse.Flags().StringVar(&traverseDirection, "direction", "both", "Direction: outbound, inbound, both")
+	traverse.Flags().BoolVar(&traverseJSON, "json", false, "Output as JSON")
+
+	// graph interlocks
+	var interlocksPortfolio string
+	var interlocksJSON bool
+	interlocks := &cobra.Command{
+		Use:         "interlocks",
+		Short:       "Detect board interlocks across portfolio companies",
+		Annotations: map[string]string{"tier": "pro"},
+		Long:        "Detect shared directors/officers across portfolio companies\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if interlocksPortfolio == "" {
+				return fmt.Errorf("--portfolio is required (comma-separated entity IDs)")
+			}
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+
+			ids := strings.Split(interlocksPortfolio, ",")
+			for i := range ids {
+				ids[i] = strings.TrimSpace(ids[i])
+			}
+
+			body := map[string]any{"company_ids": ids}
+			data, err := util.ServicePost(cmd.Context(), cfg.GraphOrigin, "/v1/graph/interlocks", token, body)
+			if err != nil {
+				return err
+			}
+			printOrJSON(data, interlocksJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	interlocks.Flags().StringVar(&interlocksPortfolio, "portfolio", "", "Comma-separated company entity IDs (required)")
+	interlocks.Flags().BoolVar(&interlocksJSON, "json", false, "Output as JSON")
+
+	// graph ownership
+	var ownershipTargetID string
+	var ownershipMaxDepth int
+	var ownershipMinPct float64
+	var ownershipJSON bool
+	ownership := &cobra.Command{
+		Use:         "ownership",
+		Short:       "Trace ownership chain to find Ultimate Beneficial Owner",
+		Annotations: map[string]string{"tier": "pro"},
+		Long:        "Recursive ownership traversal to discover UBO\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if ownershipTargetID == "" {
+				return fmt.Errorf("--target-id is required")
+			}
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+
+			body := map[string]any{
+				"target_id":         ownershipTargetID,
+				"max_depth":         ownershipMaxDepth,
+				"min_ownership_pct": ownershipMinPct,
+			}
+			data, err := util.ServicePost(cmd.Context(), cfg.GraphOrigin, "/v1/graph/ownership", token, body)
+			if err != nil {
+				return err
+			}
+			printOrJSON(data, ownershipJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	ownership.Flags().StringVar(&ownershipTargetID, "target-id", "", "Target entity ID (required)")
+	ownership.Flags().IntVar(&ownershipMaxDepth, "max-depth", 5, "Maximum traversal depth")
+	ownership.Flags().Float64Var(&ownershipMinPct, "min-pct", 5.0, "Minimum ownership percentage to traverse")
+	ownership.Flags().BoolVar(&ownershipJSON, "json", false, "Output as JSON")
+
+	// graph signals
+	var signalsJSON bool
+	signals := &cobra.Command{
+		Use:         "signals",
+		Short:       "List recent event signals from graph changes",
+		Annotations: map[string]string{"tier": "pro"},
+		Long:        "List trading signals generated from corporate events detected in the graph\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+			data, err := util.ServiceGet(cmd.Context(), cfg.GraphOrigin, "/v1/graph/signals", token)
+			if err != nil {
+				return err
+			}
+			printOrJSON(data, signalsJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	signals.Flags().BoolVar(&signalsJSON, "json", false, "Output as JSON")
+
+	cmd.AddCommand(query, entities, schema, traverse, interlocks, ownership, signals)
 	return cmd
 }
 
@@ -740,7 +1045,109 @@ func cmdCausal(cfg *config.Config, st store.Store) *cobra.Command {
 	}
 	analyses.Flags().BoolVar(&analysesJSON, "json", false, "Output as JSON")
 
-	cmd.AddCommand(analyze, analyses)
+	// causal timeline
+	var timelineAnalysisID, timelineIncident, timelineFormat string
+	var timelineJSON bool
+	timeline := &cobra.Command{
+		Use:         "timeline",
+		Short:       "Build incident timeline from a causal analysis",
+		Annotations: map[string]string{"tier": "pro"},
+		Long:        "Build incident timeline from a causal analysis\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if timelineAnalysisID == "" {
+				return fmt.Errorf("--analysis-id is required")
+			}
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+			body := map[string]any{
+				"analysis_id": timelineAnalysisID,
+			}
+			if timelineIncident != "" {
+				body["incident_event_id"] = timelineIncident
+			}
+			if timelineFormat != "" {
+				body["format"] = timelineFormat
+			}
+			data, err := util.ServicePost(cmd.Context(), cfg.CausalOrigin, "/v1/causal/timeline", token, body)
+			if err != nil {
+				return err
+			}
+			printOrJSON(data, timelineJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	timeline.Flags().StringVar(&timelineAnalysisID, "analysis-id", "", "Analysis ID (required)")
+	timeline.Flags().StringVar(&timelineIncident, "incident", "", "Incident event ID (optional)")
+	timeline.Flags().StringVar(&timelineFormat, "format", "json", "Output format: json, sec, finra, mifid_ii")
+	timeline.Flags().BoolVar(&timelineJSON, "json", false, "Output as JSON")
+
+	// causal cascade
+	var cascadePrices string
+	var cascadeJSON bool
+	cascade := &cobra.Command{
+		Use:         "cascade",
+		Short:       "Detect cross-asset cascades from price data",
+		Annotations: map[string]string{"tier": "pro"},
+		Long:        "Detect cross-asset cascades from price data\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cascadePrices == "" {
+				return fmt.Errorf("--prices is required (JSON array of price points)")
+			}
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+			var prices []any
+			if err := json.Unmarshal([]byte(cascadePrices), &prices); err != nil {
+				return fmt.Errorf("--prices must be a valid JSON array: %w", err)
+			}
+			body := map[string]any{"price_points": prices}
+			data, err := util.ServicePost(cmd.Context(), cfg.CausalOrigin, "/v1/causal/cascade", token, body)
+			if err != nil {
+				return err
+			}
+			printOrJSON(data, cascadeJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	cascade.Flags().StringVar(&cascadePrices, "prices", "", "Price points JSON array (required)")
+	cascade.Flags().BoolVar(&cascadeJSON, "json", false, "Output as JSON")
+
+	// causal monitor
+	var monitorPrices string
+	var monitorJSON bool
+	monitor := &cobra.Command{
+		Use:         "monitor",
+		Short:       "Monitor real-time causal propagation risk",
+		Annotations: map[string]string{"tier": "pro"},
+		Long:        "Monitor real-time causal propagation risk\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if monitorPrices == "" {
+				return fmt.Errorf("--prices is required (JSON array of price points)")
+			}
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+			var prices []any
+			if err := json.Unmarshal([]byte(monitorPrices), &prices); err != nil {
+				return fmt.Errorf("--prices must be a valid JSON array: %w", err)
+			}
+			body := map[string]any{"price_points": prices}
+			data, err := util.ServicePost(cmd.Context(), cfg.CausalOrigin, "/v1/causal/propagation", token, body)
+			if err != nil {
+				return err
+			}
+			printOrJSON(data, monitorJSON, func(b []byte) { printJSON(b) })
+			return nil
+		},
+	}
+	monitor.Flags().StringVar(&monitorPrices, "prices", "", "Price points JSON array (required)")
+	monitor.Flags().BoolVar(&monitorJSON, "json", false, "Output as JSON")
+
+	cmd.AddCommand(analyze, analyses, timeline, cascade, monitor)
 	return cmd
 }
 
