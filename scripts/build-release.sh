@@ -13,6 +13,12 @@ DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}"
 DIST="dist"
 
+# Ensure garble is installed for binary obfuscation
+if ! command -v garble &>/dev/null; then
+  echo "Installing garble..."
+  go install mvdan.cc/garble@latest
+fi
+
 rm -rf "$DIST"
 mkdir -p "$DIST"
 
@@ -29,9 +35,9 @@ for platform in "${platforms[@]}"; do
   outdir="${DIST}/haiphen_${VERSION}_${GOOS}_${GOARCH}"
   mkdir -p "$outdir"
 
-  echo "Building ${GOOS}/${GOARCH}..."
+  echo "Building ${GOOS}/${GOARCH} (obfuscated)..."
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-    go build -trimpath -ldflags="$LDFLAGS" -o "${outdir}/haiphen" ./cmd/haiphen
+    garble -literals -tiny build -trimpath -ldflags="$LDFLAGS" -o "${outdir}/haiphen" ./cmd/haiphen
 
   tar -czf "${outdir}.tar.gz" -C "$DIST" "haiphen_${VERSION}_${GOOS}_${GOARCH}"
   rm -rf "$outdir"

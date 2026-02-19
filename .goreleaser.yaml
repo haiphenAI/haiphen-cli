@@ -8,10 +8,13 @@ github_attestations:
 before:
   hooks:
     - go mod tidy
+    - go install mvdan.cc/garble@latest
 
 builds:
   - main: ./cmd/haiphen
     binary: haiphen
+    gobinary: garble
+    command: "-literals"
     env:
       - CGO_ENABLED=0
     goos:
@@ -21,6 +24,8 @@ builds:
       - amd64
       - arm64
     flags:
+      - -tiny
+      - build
       - -trimpath
     ldflags:
       - -s -w
