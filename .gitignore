@@ -1,5 +1,6 @@
 # build output
 /haiphen
+/haiphen-smoke
 /*.exe
 /*.out
 /dist/
