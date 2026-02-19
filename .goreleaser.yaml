@@ -20,6 +20,8 @@ builds:
     goarch:
       - amd64
       - arm64
+    flags:
+      - -trimpath
     ldflags:
       - -s -w
       - -X main.version={{.Version}}
@@ -57,7 +59,7 @@ brews:
     directory: Formula
     homepage: "https://haiphen.io"
     description: "Haiphen CLI — local gateway and command center for edge protocol intelligence"
-    license: MIT
+    license: Proprietary
     test: |
       system "#{bin}/haiphen", "--help"
     install: |
