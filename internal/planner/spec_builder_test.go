@@ -141,8 +141,16 @@ evaluate causal dag into root causes`
 		t.Fatal("RunPipeline returned nil")
 	}
 
-	if len(result.Coordinates) < 3 {
-		t.Errorf("got %d coordinates, want >= 3", len(result.Coordinates))
+	if len(result.Coordinates) == 0 {
+		t.Fatal("got 0 coordinates, want >= 1")
+	}
+	// In Tucker mode (ModeAuto with Python available), coordinates correspond to
+	// latent action modes (rank_a), which may be fewer than the number of services.
+	// In service mode, there would be >= 3. Accept either.
+	if len(result.DiscoveredCoordinates) > 0 {
+		t.Logf("Tucker mode: %d discovered coordinates", len(result.DiscoveredCoordinates))
+	} else if len(result.Coordinates) < 3 {
+		t.Errorf("service mode: got %d coordinates, want >= 3", len(result.Coordinates))
 	}
 
 	// Verify ProblemSpec is valid JSON
