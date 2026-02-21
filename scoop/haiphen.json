@@ -1,12 +1,12 @@
 {
-  "version": "0.2.3",
-  "description": "Haiphen CLI — Semantic Edge Protocol Intelligence Platform",
+  "version": "0.2.6",
+  "description": "Haiphen CLI \u2014 Semantic Edge Protocol Intelligence Platform",
   "homepage": "https://haiphen.io",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/haiphenAI/haiphen-cli/releases/download/v0.2.3/haiphen_0.2.3_windows_amd64.tar.gz",
-      "hash": ""
+      "url": "https://github.com/haiphenAI/haiphen-cli/releases/download/v0.2.6/haiphen_0.2.6_windows_amd64.tar.gz",
+      "hash": "a7c86848717901c787651f55e7c092aecc3b86e294da3ff48e925bc1ea8cbc8d"
     }
   },
   "bin": "haiphen.exe",
