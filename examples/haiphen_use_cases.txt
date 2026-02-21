@@ -1,0 +1,51 @@
+platform:
+ingest configuration from disk
+load authentication from OAuth provider
+store session tokens in keyring
+deliver API gateway to all services
+
+secure:
+fetch CVE feeds from NVD database
+extract vulnerabilities from CVE feeds
+analyze vulnerabilities into risk assessments
+score risk assessments into severity rankings
+store severity rankings in security report
+
+network:
+collect packet captures from network interfaces
+analyze packet captures into latency measurements
+correlate latency measurements into topology map
+detect anomalies from latency measurements
+
+graph:
+extract entities from SEC filings
+enrich entities into entity profiles
+map entity profiles into relationship graph
+store relationship graph in knowledge base
+
+risk:
+analyze entity profiles into risk factors
+compute risk factors into VaR estimates
+aggregate VaR estimates into portfolio risk
+generate portfolio risk into risk report
+
+causal:
+correlate entity profiles into event sequences
+analyze event sequences into causal DAG
+evaluate causal DAG into root causes
+compute root causes into counterfactuals
+
+supply:
+ingest dependency manifests from package registries
+analyze dependency manifests into supply chain graph
+score supply chain graph into concentration metrics
+detect vulnerabilities from supply chain graph
+
+prospect:
+aggregate security report from secure engine
+aggregate topology map from network engine
+aggregate knowledge base from graph engine
+aggregate risk report from risk engine
+aggregate root causes from causal engine
+aggregate concentration metrics from supply engine
+deliver unified analysis into prospect report

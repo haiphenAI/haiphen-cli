@@ -1,0 +1,385 @@
+package planner
+
+import (
+	"math"
+	"sort"
+	"strings"
+)
+
+// DiscoveredCoordinate is a coordinate derived from Tucker latent action modes.
+type DiscoveredCoordinate struct {
+	CoordinateSpec                    // embeds Name, Mass, Damping, etc.
+	LatentIndex    int       `json:"latent_index"`
+	ActionLoadings []float64 `json:"action_loadings"`
+	ServiceWeights []float64 `json:"service_weights"`
+	ObjectWeights  []float64 `json:"object_weights"`
+}
+
+// DiscoverCoordinates creates one coordinate per latent action mode from Tucker
+// decomposition. Each coordinate captures a natural degree of freedom discovered
+// by the tensor structure rather than being 1:1 with services.
+func DiscoverCoordinates(tucker *TuckerResult, triples *TripleSet, config PlanConfig) []DiscoveredCoordinate {
+	if tucker == nil || len(tucker.UA) == 0 || len(tucker.G) == 0 {
+		return nil
+	}
+
+	rankA := tucker.RankA
+	if rankA <= 0 {
+		return nil
+	}
+
+	svA := tucker.SingularValues["a"]
+	svA0 := 1.0
+	if len(svA) > 0 && svA[0] > 0 {
+		svA0 = svA[0]
+	}
+
+	var discovered []DiscoveredCoordinate
+
+	for j := 0; j < rankA; j++ {
+		// Action loadings: column j of U_a
+		actionLoadings := extractColumn(tucker.UA, j)
+
+		// Marginalize G for this action mode
+		svcModeWeights, objModeWeights := marginalizeG(tucker.G, j)
+
+		// Project latent-mode weights back to raw dimensions
+		serviceWeights := projectToRawWeights(svcModeWeights, tucker.US)
+		objectWeights := projectToRawWeights(objModeWeights, tucker.UO)
+
+		// Name from coordinate labels or fallback
+		name := ""
+		if j < len(tucker.CoordinateLabels) {
+			name = tucker.CoordinateLabels[j]
+		}
+		if name == "" {
+			name = topLoadings(actionLoadings, triples.Actions, 1)[0]
+		}
+
+		// Mass: importance from singular value spectrum
+		svJ := 0.0
+		if j < len(svA) {
+			svJ = svA[j]
+		}
+		mass := 1.0 + 2.0*svJ/svA0
+		mass = clamp(mass, 0.5, 3.0)
+
+		// Damping: service spread — more services loading → more cross-cutting friction
+		damping := 2.0 + 3.0*entropyFromWeights(serviceWeights)
+		damping = clamp(damping, 1.0, 5.0)
+
+		// Tags: top 3 raw actions by loading
+		tags := topLoadings(actionLoadings, triples.Actions, 3)
+
+		// Input/Output: classify top objects by role in triples
+		inputObjs, outputObjs := classifyObjects(objectWeights, triples, 3)
+
+		coord := DiscoveredCoordinate{
+			CoordinateSpec: CoordinateSpec{
+				Name:        name,
+				Description: "Latent action mode: " + strings.Join(tags, ", "),
+				Mass:        round4(mass),
+				Damping:     round4(damping),
+				Initial:     config.InitialDefault,
+				Final:       config.FinalDefault,
+				Input:       strings.Join(inputObjs, ", "),
+				Output:      strings.Join(outputObjs, ", "),
+				Tags:        tags,
+			},
+			LatentIndex:    j,
+			ActionLoadings: actionLoadings,
+			ServiceWeights: serviceWeights,
+			ObjectWeights:  objectWeights,
+		}
+		discovered = append(discovered, coord)
+	}
+
+	return discovered
+}
+
+// marginalizeG computes per-service-mode and per-object-mode weights for a fixed
+// action mode index j. For the core tensor G[s][a][o]:
+//
+//	svcWeight[s] = sum_o |G[s][j][o]|
+//	objWeight[o] = sum_s |G[s][j][o]|
+func marginalizeG(G [][][]float64, actionIdx int) (svcWeights, objWeights []float64) {
+	if len(G) == 0 {
+		return nil, nil
+	}
+	rankS := len(G)
+	rankA := 0
+	rankO := 0
+	if len(G[0]) > 0 {
+		rankA = len(G[0])
+		if len(G[0][0]) > 0 {
+			rankO = len(G[0][0])
+		}
+	}
+	if actionIdx < 0 || actionIdx >= rankA {
+		return nil, nil
+	}
+
+	svcWeights = make([]float64, rankS)
+	objWeights = make([]float64, rankO)
+
+	for s := 0; s < rankS; s++ {
+		for o := 0; o < rankO; o++ {
+			v := math.Abs(G[s][actionIdx][o])
+			svcWeights[s] += v
+			objWeights[o] += v
+		}
+	}
+	return svcWeights, objWeights
+}
+
+// projectToRawWeights multiplies latent-mode weights back through a factor matrix
+// to get per-raw-dimension weights. U is (rawDim × latentDim), weights has length
+// latentDim. Result has length rawDim.
+func projectToRawWeights(modeWeights []float64, U [][]float64) []float64 {
+	if len(U) == 0 || len(modeWeights) == 0 {
+		return nil
+	}
+	raw := make([]float64, len(U))
+	for i, row := range U {
+		for l := 0; l < len(row) && l < len(modeWeights); l++ {
+			raw[i] += math.Abs(row[l]) * modeWeights[l]
+		}
+	}
+	return raw
+}
+
+// topLoadings returns the top n names by absolute value of the corresponding
+// weight in vec. Names and vec must be aligned by index.
+func topLoadings(vec []float64, names []string, n int) []string {
+	if len(vec) == 0 || len(names) == 0 || n <= 0 {
+		return nil
+	}
+
+	type entry struct {
+		name string
+		val  float64
+	}
+	entries := make([]entry, 0, len(vec))
+	for i := 0; i < len(vec) && i < len(names); i++ {
+		entries = append(entries, entry{names[i], math.Abs(vec[i])})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].val > entries[j].val
+	})
+
+	if n > len(entries) {
+		n = len(entries)
+	}
+	result := make([]string, n)
+	for i := 0; i < n; i++ {
+		result[i] = entries[i].name
+	}
+	return result
+}
+
+// entropyFromWeights computes normalized Shannon entropy of a weight vector.
+// Returns 0.0 for a concentrated (single-element) distribution and 1.0 for
+// uniform. Empty or all-zero vectors return 0.0.
+func entropyFromWeights(weights []float64) float64 {
+	n := len(weights)
+	if n <= 1 {
+		return 0.0
+	}
+
+	total := 0.0
+	for _, w := range weights {
+		total += math.Abs(w)
+	}
+	if total == 0 {
+		return 0.0
+	}
+
+	entropy := 0.0
+	for _, w := range weights {
+		p := math.Abs(w) / total
+		if p > 0 {
+			entropy -= p * math.Log(p)
+		}
+	}
+
+	maxEntropy := math.Log(float64(n))
+	if maxEntropy == 0 {
+		return 0.0
+	}
+	return entropy / maxEntropy
+}
+
+// classifyObjects picks the top n objects by weight and classifies them as
+// input or output based on their roles in the triple set.
+func classifyObjects(objectWeights []float64, triples *TripleSet, n int) (inputs, outputs []string) {
+	if len(objectWeights) == 0 || triples == nil {
+		return nil, nil
+	}
+
+	topObjs := topLoadings(objectWeights, triples.Objects, n)
+
+	// Build role sets from triples
+	isInput := make(map[string]bool)
+	isOutput := make(map[string]bool)
+	for _, t := range triples.Triples {
+		if t.Input != "" {
+			isInput[t.Input] = true
+		}
+		if t.Output != "" {
+			isOutput[t.Output] = true
+		}
+	}
+
+	for _, obj := range topObjs {
+		if isInput[obj] && !isOutput[obj] {
+			inputs = append(inputs, obj)
+		} else if isOutput[obj] {
+			outputs = append(outputs, obj)
+		} else {
+			// Ambiguous — default to input
+			inputs = append(inputs, obj)
+		}
+	}
+	return inputs, outputs
+}
+
+// extractColumn extracts column j from a row-major 2D matrix.
+func extractColumn(matrix [][]float64, j int) []float64 {
+	col := make([]float64, len(matrix))
+	for i, row := range matrix {
+		if j < len(row) {
+			col[i] = row[j]
+		}
+	}
+	return col
+}
+
+// projectDependencies maps cross-service edges into latent coordinate
+// dependencies. For each edge, it finds the dominant latent action mode for
+// the source and target service and creates a dependency between them.
+func projectDependencies(crossEdges []FlowEdge, tucker *TuckerResult, triples *TripleSet, discovered []DiscoveredCoordinate) []DependencySpec {
+	if len(crossEdges) == 0 || len(discovered) == 0 {
+		return nil
+	}
+
+	// Map each raw service to its dominant latent coordinate (highest serviceWeight)
+	svcIdx := indexMap(triples.Services)
+	svcToCoord := make(map[string]string) // service name → discovered coord name
+	for _, dc := range discovered {
+		for si, w := range dc.ServiceWeights {
+			svc := ""
+			if si < len(triples.Services) {
+				svc = triples.Services[si]
+			}
+			if svc == "" {
+				continue
+			}
+			// Check if this coordinate has the highest weight for this service
+			bestWeight := 0.0
+			if existing, ok := svcToCoord[svc]; ok {
+				// Find the weight of the existing best
+				for _, d2 := range discovered {
+					if d2.CoordinateSpec.Name == existing {
+						idx := svcIdx[svc]
+						if idx < len(d2.ServiceWeights) {
+							bestWeight = d2.ServiceWeights[idx]
+						}
+						break
+					}
+				}
+			}
+			if w > bestWeight {
+				svcToCoord[svc] = dc.CoordinateSpec.Name
+			}
+		}
+	}
+
+	// Aggregate cross-service edges into latent coordinate dependencies
+	type depKey struct{ from, to string }
+	depStrength := make(map[depKey]float64)
+
+	for _, e := range crossEdges {
+		fromCoord := svcToCoord[e.FromID]
+		toCoord := svcToCoord[e.ToID]
+		if fromCoord == "" || toCoord == "" || fromCoord == toCoord {
+			continue
+		}
+		depStrength[depKey{fromCoord, toCoord}] += e.Confidence
+	}
+
+	var deps []DependencySpec
+	for dk, strength := range depStrength {
+		deps = append(deps, DependencySpec{
+			From:      dk.from,
+			To:        dk.to,
+			Hard:      strength >= 3.0,
+			Strength:  round4(clamp(strength*3.0, 3.0, 20.0)),
+			Rationale: "Projected from cross-service data flow through Tucker latent space",
+		})
+	}
+
+	sort.Slice(deps, func(i, j int) bool {
+		if deps[i].From != deps[j].From {
+			return deps[i].From < deps[j].From
+		}
+		return deps[i].To < deps[j].To
+	})
+	return deps
+}
+
+// buildDiscoveredCouplings computes synergy couplings between discovered
+// coordinates by measuring shared structure in the core tensor G.
+// coupling(j1,j2) = sum_{s,o} |G[s][j1][o] * G[s][j2][o]|
+func buildDiscoveredCouplings(discovered []DiscoveredCoordinate, tucker *TuckerResult) []CouplingSpec {
+	if tucker == nil || len(tucker.G) == 0 || len(discovered) < 2 {
+		return nil
+	}
+
+	G := tucker.G
+	rankS := len(G)
+
+	var couplings []CouplingSpec
+
+	for i := 0; i < len(discovered); i++ {
+		j1 := discovered[i].LatentIndex
+		for k := i + 1; k < len(discovered); k++ {
+			j2 := discovered[k].LatentIndex
+
+			// Check bounds
+			if j1 >= len(G[0]) || j2 >= len(G[0]) {
+				continue
+			}
+
+			// Compute coupling strength
+			strength := 0.0
+			for s := 0; s < rankS; s++ {
+				for o := 0; o < len(G[s][j1]) && o < len(G[s][j2]); o++ {
+					strength += math.Abs(G[s][j1][o] * G[s][j2][o])
+				}
+			}
+
+			if strength > 0.1 {
+				couplings = append(couplings, CouplingSpec{
+					Type:        "synergy",
+					Coordinates: []string{discovered[i].CoordinateSpec.Name, discovered[k].CoordinateSpec.Name},
+					Strength:    round4(clamp(strength*5.0, 1.0, 8.0)),
+					Description: "Tucker core tensor shared structure between latent modes",
+				})
+			}
+		}
+	}
+
+	sort.Slice(couplings, func(i, j int) bool {
+		return couplings[i].Description < couplings[j].Description
+	})
+	return couplings
+}
+
+// discoveredToCoords extracts the embedded CoordinateSpec from each DiscoveredCoordinate.
+func discoveredToCoords(d []DiscoveredCoordinate) []CoordinateSpec {
+	coords := make([]CoordinateSpec, len(d))
+	for i, dc := range d {
+		coords[i] = dc.CoordinateSpec
+	}
+	return coords
+}
