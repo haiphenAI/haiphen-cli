@@ -20,6 +20,7 @@ builds:
     goos:
       - darwin
       - linux
+      - windows
     goarch:
       - amd64
       - arm64
@@ -37,6 +38,9 @@ archives:
   - format: tar.gz
     name_template: >-
       {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    format_overrides:
+      - goos: windows
+        format: zip
 
 checksum:
   name_template: checksums.txt
@@ -69,3 +73,12 @@ brews:
       system "#{bin}/haiphen", "--help"
     install: |
       bin.install "haiphen"
+
+scoops:
+  - repository:
+      owner: haiphenAI
+      name: scoop-bucket
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: "https://haiphen.io"
+    description: "Haiphen CLI — Semantic Edge Protocol Intelligence Platform"
+    license: Proprietary
