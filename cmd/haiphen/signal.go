@@ -100,7 +100,7 @@ func cmdSignalDaemon(cfg *config.Config, st store.Store) *cobra.Command {
 				proc.Env = append(os.Environ(), "HAIPHEN_SIGNAL_TOKEN="+token)
 				proc.Stdout = nil
 				proc.Stderr = nil
-				proc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				proc.SysProcAttr = daemonProcAttr()
 
 				if err := proc.Start(); err != nil {
 					return fmt.Errorf("fork: %w", err)

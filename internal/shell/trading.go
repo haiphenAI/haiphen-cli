@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/haiphen/haiphen-cli/internal/broker"
 	brokertotp "github.com/haiphen/haiphen-cli/internal/broker/totp"
@@ -642,7 +641,7 @@ func stepTradingDaemon(cfg *config.Config, st store.Store) Step {
 			proc.Env = append(os.Environ(), "HAIPHEN_SIGNAL_TOKEN="+tok.AccessToken)
 			proc.Stdout = nil
 			proc.Stderr = nil
-			proc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			proc.SysProcAttr = daemonProcAttr()
 
 			if err := proc.Start(); err != nil {
 				return StepResult{Error: fmt.Errorf("fork daemon: %w", err)}
