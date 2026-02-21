@@ -15,6 +15,9 @@ import (
 
 var serviceClient = &http.Client{Timeout: 90 * time.Second}
 
+// Version is set from main via ldflags. "dev" skips API version enforcement.
+var Version = "dev"
+
 // ServiceGet performs an authenticated GET request to a service endpoint.
 func ServiceGet(ctx context.Context, origin, path, token string) ([]byte, error) {
 	url := strings.TrimRight(origin, "/") + path
@@ -26,6 +29,7 @@ func ServiceGet(ctx context.Context, origin, path, token string) ([]byte, error)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
 	req.Header.Set("X-Haiphen-Gateway", "local-cli")
+	req.Header.Set("X-Client-Version", Version)
 
 	resp, err := serviceClient.Do(req)
 	if err != nil {
@@ -36,6 +40,14 @@ func ServiceGet(ctx context.Context, origin, path, token string) ([]byte, error)
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+
+	if resp.StatusCode == 426 {
+		fmt.Fprintf(os.Stderr, "\nYour CLI (v%s) is no longer supported. Upgrade: brew upgrade haiphen\n\n", Version)
+		return nil, fmt.Errorf("upgrade required: %s", strings.TrimSpace(string(body)))
+	}
+	if latest := resp.Header.Get("X-Upgrade-Available"); latest != "" {
+		fmt.Fprintf(os.Stderr, "Update available: %s -> %s (brew upgrade haiphen)\n", Version, latest)
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -70,6 +82,7 @@ func ServicePost(ctx context.Context, origin, path, token string, payload any) (
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
 	req.Header.Set("X-Haiphen-Gateway", "local-cli")
+	req.Header.Set("X-Client-Version", Version)
 
 	resp, err := serviceClient.Do(req)
 	if err != nil {
@@ -80,6 +93,14 @@ func ServicePost(ctx context.Context, origin, path, token string, payload any) (
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+
+	if resp.StatusCode == 426 {
+		fmt.Fprintf(os.Stderr, "\nYour CLI (v%s) is no longer supported. Upgrade: brew upgrade haiphen\n\n", Version)
+		return nil, fmt.Errorf("upgrade required: %s", strings.TrimSpace(string(body)))
+	}
+	if latest := resp.Header.Get("X-Upgrade-Available"); latest != "" {
+		fmt.Fprintf(os.Stderr, "Update available: %s -> %s (brew upgrade haiphen)\n", Version, latest)
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -114,6 +135,7 @@ func ServicePut(ctx context.Context, origin, path, token string, payload any) ([
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
 	req.Header.Set("X-Haiphen-Gateway", "local-cli")
+	req.Header.Set("X-Client-Version", Version)
 
 	resp, err := serviceClient.Do(req)
 	if err != nil {
@@ -124,6 +146,14 @@ func ServicePut(ctx context.Context, origin, path, token string, payload any) ([
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+
+	if resp.StatusCode == 426 {
+		fmt.Fprintf(os.Stderr, "\nYour CLI (v%s) is no longer supported. Upgrade: brew upgrade haiphen\n\n", Version)
+		return nil, fmt.Errorf("upgrade required: %s", strings.TrimSpace(string(body)))
+	}
+	if latest := resp.Header.Get("X-Upgrade-Available"); latest != "" {
+		fmt.Fprintf(os.Stderr, "Update available: %s -> %s (brew upgrade haiphen)\n", Version, latest)
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -147,6 +177,7 @@ func ServiceDelete(ctx context.Context, origin, path, token string) ([]byte, err
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
 	req.Header.Set("X-Haiphen-Gateway", "local-cli")
+	req.Header.Set("X-Client-Version", Version)
 
 	resp, err := serviceClient.Do(req)
 	if err != nil {
@@ -157,6 +188,14 @@ func ServiceDelete(ctx context.Context, origin, path, token string) ([]byte, err
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+
+	if resp.StatusCode == 426 {
+		fmt.Fprintf(os.Stderr, "\nYour CLI (v%s) is no longer supported. Upgrade: brew upgrade haiphen\n\n", Version)
+		return nil, fmt.Errorf("upgrade required: %s", strings.TrimSpace(string(body)))
+	}
+	if latest := resp.Header.Get("X-Upgrade-Available"); latest != "" {
+		fmt.Fprintf(os.Stderr, "Update available: %s -> %s (brew upgrade haiphen)\n", Version, latest)
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {

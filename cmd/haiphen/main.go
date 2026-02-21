@@ -48,6 +48,8 @@ func main() {
 
 	cfg := config.LoadFromDisk("default")
 
+	util.Version = version
+
 	root := &cobra.Command{
 		Use:   "haiphen",
 		Short: "Haiphen local gateway + CLI",
@@ -179,6 +181,7 @@ func main() {
 	root.AddCommand(cmdProspect(cfg, st))
 	root.AddCommand(cmdBroker(cfg, st))
 	root.AddCommand(cmdSignal(cfg, st))
+	root.AddCommand(cmdPlan(cfg, st))
 	root.AddCommand(cmdVersion())
 
 	// Early intercept: launch interactive shell before Cobra dispatch.

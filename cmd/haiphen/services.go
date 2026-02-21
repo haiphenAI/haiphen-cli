@@ -689,6 +689,7 @@ func cmdNetwork(cfg *config.Config, st store.Store) *cobra.Command {
 	feeds.Flags().BoolVar(&feedsJSON, "json", false, "Output as JSON")
 
 	cmd.AddCommand(trace, traces, protocols, decode, pcap, latency, feeds)
+	registerNetworkSubcommands(cmd, cfg, st)
 	return cmd
 }
 
@@ -898,6 +899,7 @@ func cmdGraph(cfg *config.Config, st store.Store) *cobra.Command {
 	signals.Flags().BoolVar(&signalsJSON, "json", false, "Output as JSON")
 
 	cmd.AddCommand(query, entities, schema, traverse, interlocks, ownership, signals)
+	registerGraphSubcommands(cmd, cfg, st)
 	return cmd
 }
 
@@ -977,6 +979,7 @@ func cmdRisk(cfg *config.Config, st store.Store) *cobra.Command {
 	assessments.Flags().BoolVar(&assessmentsJSON, "json", false, "Output as JSON")
 
 	cmd.AddCommand(assess, models, assessments)
+	registerRiskSubcommands(cmd, cfg, st)
 	return cmd
 }
 
@@ -1148,6 +1151,7 @@ func cmdCausal(cfg *config.Config, st store.Store) *cobra.Command {
 	monitor.Flags().BoolVar(&monitorJSON, "json", false, "Output as JSON")
 
 	cmd.AddCommand(analyze, analyses, timeline, cascade, monitor)
+	registerCausalSubcommands(cmd, cfg, st)
 	return cmd
 }
 
@@ -1232,5 +1236,6 @@ func cmdSupply(cfg *config.Config, st store.Store) *cobra.Command {
 	alerts.Flags().BoolVar(&alertsJSON, "json", false, "Output as JSON")
 
 	cmd.AddCommand(supAssess, suppliers, alerts)
+	registerSupplySubcommands(cmd, cfg, st)
 	return cmd
 }
