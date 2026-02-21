@@ -514,9 +514,16 @@ Each iteration writes to output-dir/iteration_N/.`,
 					return fmt.Errorf("solve iteration %d: %w", iter, err)
 				}
 
+				// Step 2b: Synthesize test results from trajectory
+				resultsFile := filepath.Join(iterDir, "results.json")
+				if err := synthesizeTestResults(trajFile, resultsFile); err != nil {
+					fmt.Fprintf(os.Stderr, "  synthesize results failed (non-fatal): %v\n", err)
+					continue
+				}
+
 				// Step 3: Python feedback
 				fbFile := filepath.Join(iterDir, "feedback.json")
-				fbArgs := []string{solverPath, "feedback", specFile, "--output", fbFile}
+				fbArgs := []string{solverPath, "feedback", specFile, "--results", resultsFile, "--output", fbFile}
 				fbCmd := exec.CommandContext(cmd.Context(), "python3", fbArgs...)
 				var fbOut bytes.Buffer
 				fbCmd.Stdout = &fbOut
@@ -592,6 +599,53 @@ Each iteration writes to output-dir/iteration_N/.`,
 	cmd.Flags().IntVar(&maxIterations, "max-iterations", 10, "Maximum regression iterations")
 	cmd.Flags().StringVar(&solverDir, "solver-dir", "", "Path to Lagrangian solver directory")
 	return cmd
+}
+
+// ---- Test result synthesis ----
+
+// synthesizeTestResults reads a trajectory JSON and creates a test results JSON
+// suitable for the Python feedback command. Each coordinate's final trajectory
+// value becomes an observation; coordinates reaching >= 80% of their target are
+// marked as passed.
+func synthesizeTestResults(trajFile, resultsFile string) error {
+	data, err := os.ReadFile(trajFile)
+	if err != nil {
+		return fmt.Errorf("read trajectory: %w", err)
+	}
+
+	var traj trajectoryOutput
+	if err := json.Unmarshal(data, &traj); err != nil {
+		return fmt.Errorf("decode trajectory: %w", err)
+	}
+
+	var results []map[string]any
+	for _, coord := range traj.Coordinates {
+		// Use the last value in the trajectory as the observation
+		observation := 0.0
+		if len(coord.Values) > 0 {
+			observation = coord.Values[len(coord.Values)-1]
+		}
+
+		// Consider "passed" if observation reaches >= 80% of target (assume target ≈ 0.9)
+		passed := observation >= 0.72 // 0.9 * 0.8
+		noise := 0.05
+		if !passed {
+			noise = 0.20
+		}
+
+		results = append(results, map[string]any{
+			"coordinate":  coord.Name,
+			"passed":      passed,
+			"observation": observation,
+			"noise":       noise,
+		})
+	}
+
+	out, err := json.MarshalIndent(results, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal results: %w", err)
+	}
+	return os.WriteFile(resultsFile, out, 0644)
 }
 
 // ---- Solver lookup ----
