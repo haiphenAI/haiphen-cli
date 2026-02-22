@@ -1,6 +1,9 @@
 package planner
 
-import "math"
+import (
+	"fmt"
+	"math"
+)
 
 // RegressionState tracks the state of the regression loop across iterations.
 type RegressionState struct {
@@ -32,12 +35,18 @@ func DefaultRegressionConfig() RegressionConfig {
 }
 
 // CheckConvergence evaluates whether the regression loop has converged.
-// Three conditions must all hold:
+//
+// Primary convergence (strict): all three conditions hold:
 //  1. Action stability: relative change < actionTolerance
 //  2. Uncertainty: max_sigma from feedback < sigmaThreshold
 //  3. Coordinate count stable for last 2 iterations
 //
-// feedbackReport is expected to have a "max_sigma" key with a float64 value.
+// Fixed-point convergence (relaxed): if action and coordinates are stable for
+// 3+ consecutive iterations, the system is at a fixed point. Sigma may be above
+// threshold (e.g. when the feedback command doesn't accumulate Kalman state
+// across CLI invocations), but the solution is nonetheless deterministic.
+//
+// feedbackReport is expected to have "action" (float64) and "max_sigma" (float64).
 // numCoords is the current number of coordinates.
 func CheckConvergence(state *RegressionState, feedbackReport map[string]any, rc RegressionConfig, numCoords int) bool {
 	if state.Iteration < 1 {
@@ -78,18 +87,39 @@ func CheckConvergence(state *RegressionState, feedbackReport map[string]any, rc 
 	// Condition 3: Coordinate count stable
 	coordStable := numCoords == state.PrevNumCoords
 
-	converged := actionStable && sigmaOK && coordStable
-
 	// Update state for next iteration
 	state.PrevAction = action
 	state.PrevNumCoords = numCoords
 
-	if converged {
+	// Primary convergence: all criteria met
+	if actionStable && sigmaOK && coordStable {
 		state.Converged = true
 		state.Reason = "all criteria met: action stable, sigma low, coordinates stable"
+		return true
 	}
 
-	return converged
+	// Fixed-point convergence: action and coords stable for 3+ iterations
+	// (sigma may plateau above threshold when feedback doesn't persist Kalman state)
+	if actionStable && coordStable && len(state.ActionHistory) >= 3 {
+		h := state.ActionHistory
+		n := len(h)
+		// Check last 3 actions are all within tolerance of each other
+		allStable := true
+		for i := n - 2; i >= n-3 && i >= 0; i-- {
+			d := math.Max(math.Abs(h[i]), 1e-10)
+			if math.Abs(h[n-1]-h[i])/d >= rc.ActionTolerance {
+				allStable = false
+				break
+			}
+		}
+		if allStable {
+			state.Converged = true
+			state.Reason = fmt.Sprintf("fixed point: action stable for 3 iterations (sigma=%.4f, above threshold %.4f)", maxSigma, rc.SigmaThreshold)
+			return true
+		}
+	}
+
+	return false
 }
 
 // SuggestRankAdjustment proposes new Tucker ranks based on explained variance.

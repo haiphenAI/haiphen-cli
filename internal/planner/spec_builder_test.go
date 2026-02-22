@@ -12,7 +12,7 @@ func TestBuildProblemSpec(t *testing.T) {
 	config := DefaultPlanConfig()
 	config.Name = "test-problem"
 
-	result := BuildProblemSpec(dag, scores, nil, ts, config)
+	result := BuildProblemSpec(dag, scores, nil, ts, config, nil)
 
 	if result.ProblemSpec == nil {
 		t.Fatal("ProblemSpec is nil")
@@ -48,7 +48,7 @@ func TestBuildProblemSpec_Services(t *testing.T) {
 	scores := ScoreNodes(dag)
 	config := DefaultPlanConfig()
 
-	result := BuildProblemSpec(dag, scores, nil, ts, config)
+	result := BuildProblemSpec(dag, scores, nil, ts, config, nil)
 
 	// Should have coordinates for graph, risk, causal
 	coordNames := make(map[string]bool)
@@ -69,7 +69,7 @@ func TestBuildProblemSpec_Dependencies(t *testing.T) {
 	scores := ScoreNodes(dag)
 	config := DefaultPlanConfig()
 
-	result := BuildProblemSpec(dag, scores, nil, ts, config)
+	result := BuildProblemSpec(dag, scores, nil, ts, config, nil)
 
 	deps, ok := result.ProblemSpec["dependencies"]
 	if !ok {
@@ -102,7 +102,7 @@ func TestBuildProblemSpec_JSONSerializable(t *testing.T) {
 	scores := ScoreNodes(dag)
 	config := DefaultPlanConfig()
 
-	result := BuildProblemSpec(dag, scores, nil, ts, config)
+	result := BuildProblemSpec(dag, scores, nil, ts, config, nil)
 
 	data, err := json.MarshalIndent(result.ProblemSpec, "", "  ")
 	if err != nil {

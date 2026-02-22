@@ -1,0 +1,941 @@
+package planner
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+)
+
+// ============================================================================
+// Effective Field Theory: Aggregation Levels
+//
+// The pipeline maps raw text through 6 levels of coarse-graining, each
+// preserving structure from the level below while discarding irrelevant
+// degrees of freedom. Category-theoretically, each level is a category
+// (objects = items, morphisms = dependency edges) and each transition is
+// a functor that preserves composition:
+//
+//   Level 0 (Triple)     — raw (Service, Action, Object) triples
+//   Level 1 (Tensor)     — S×A×O tensor occupancy with confidence weights
+//   Level 2 (Coordinate) — Tucker HOSVD latent coordinates (mass, damping)
+//   Level 3 (Graph)      — Feature knowledge graph (4-tier hierarchy, typed edges)
+//   Level 4 (Tool)       — Executable tool specifications with I/O schemas
+//   Level 5 (Requirement)— Phased, auditable requirements document
+//
+// The functor chain F: Triple → Tensor → Coordinate → Graph → Tool → Requirement
+// composes to give end-to-end provenance: every requirement traces back to the
+// specific triples, tensor entries, Tucker weights, graph nodes, and tool specs
+// that generated it.
+// ============================================================================
+
+// AggregationLevel represents a tier in the effective field theory.
+type AggregationLevel int
+
+const (
+	LevelTriple      AggregationLevel = 0 // Raw (S, A, O) triples
+	LevelTensor      AggregationLevel = 1 // Tensor occupancy + weights
+	LevelCoordinate  AggregationLevel = 2 // Tucker latent coordinates
+	LevelGraph       AggregationLevel = 3 // Feature knowledge graph
+	LevelTool        AggregationLevel = 4 // Tool schema specs
+	LevelRequirement AggregationLevel = 5 // Requirements doc items
+)
+
+// String returns the human-readable name for an aggregation level.
+func (al AggregationLevel) String() string {
+	switch al {
+	case LevelTriple:
+		return "triple"
+	case LevelTensor:
+		return "tensor"
+	case LevelCoordinate:
+		return "coordinate"
+	case LevelGraph:
+		return "graph"
+	case LevelTool:
+		return "tool"
+	case LevelRequirement:
+		return "requirement"
+	default:
+		return fmt.Sprintf("level_%d", int(al))
+	}
+}
+
+// ---- Aggregation Schema (tunable per use case) ----
+
+// AggregationSchema configures the coarse-graining at each level transition.
+// Different schemas produce different requirement docs from the same input.
+type AggregationSchema struct {
+	Name        string                         `json:"name"`
+	Description string                         `json:"description"`
+	Version     string                         `json:"version"`
+	Levels      map[AggregationLevel]LevelConfig `json:"levels"`
+}
+
+// LevelConfig controls the functor behavior at one level transition.
+type LevelConfig struct {
+	PruneThreshold float64 `json:"prune_threshold"` // cumulative score mass to keep (0-1)
+	MergeThreshold float64 `json:"merge_threshold"` // similarity threshold for collapsing items
+	WeightFloor    float64 `json:"weight_floor"`    // minimum weight to include
+	MaxItems       int     `json:"max_items"`       // 0 = unlimited
+}
+
+// DefaultAggregationSchema returns the standard schema for software requirements.
+func DefaultAggregationSchema() AggregationSchema {
+	return AggregationSchema{
+		Name:        "default",
+		Description: "Standard software requirements aggregation",
+		Version:     "1.0",
+		Levels: map[AggregationLevel]LevelConfig{
+			LevelTriple:      {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelTensor:      {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelCoordinate:  {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelGraph:       {PruneThreshold: 0.80, WeightFloor: 0.1},
+			LevelTool:        {PruneThreshold: 0.80, WeightFloor: 0.1},
+			LevelRequirement: {PruneThreshold: 0.80, WeightFloor: 0.0, MaxItems: 0},
+		},
+	}
+}
+
+// FinanceAggregationSchema returns a schema tuned for finance/compliance use cases.
+// Tighter pruning, higher weight floors (only high-confidence items survive).
+func FinanceAggregationSchema() AggregationSchema {
+	return AggregationSchema{
+		Name:        "finance",
+		Description: "Finance/compliance requirements — higher confidence thresholds",
+		Version:     "1.0",
+		Levels: map[AggregationLevel]LevelConfig{
+			LevelTriple:      {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelTensor:      {PruneThreshold: 0.95, WeightFloor: 0.0},
+			LevelCoordinate:  {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelGraph:       {PruneThreshold: 0.70, WeightFloor: 0.2},
+			LevelTool:        {PruneThreshold: 0.70, WeightFloor: 0.2},
+			LevelRequirement: {PruneThreshold: 0.70, WeightFloor: 0.1, MaxItems: 50},
+		},
+	}
+}
+
+// MinimalAggregationSchema returns an aggressive schema — MVP only.
+func MinimalAggregationSchema() AggregationSchema {
+	return AggregationSchema{
+		Name:        "minimal",
+		Description: "Minimal viable requirements — aggressive pruning",
+		Version:     "1.0",
+		Levels: map[AggregationLevel]LevelConfig{
+			LevelTriple:      {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelTensor:      {PruneThreshold: 0.90, WeightFloor: 0.0},
+			LevelCoordinate:  {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelGraph:       {PruneThreshold: 0.50, WeightFloor: 0.3},
+			LevelTool:        {PruneThreshold: 0.50, WeightFloor: 0.3},
+			LevelRequirement: {PruneThreshold: 0.50, WeightFloor: 0.2, MaxItems: 25},
+		},
+	}
+}
+
+// LookupSchema returns the schema by name, defaulting to "default".
+func LookupSchema(name string) AggregationSchema {
+	switch strings.ToLower(name) {
+	case "finance":
+		return FinanceAggregationSchema()
+	case "minimal", "mvp":
+		return MinimalAggregationSchema()
+	default:
+		return DefaultAggregationSchema()
+	}
+}
+
+// ---- Tool Specifications (Level 4) ----
+
+// ToolType classifies the execution primitive.
+type ToolType string
+
+const (
+	ToolCLI       ToolType = "cli"       // Shell command
+	ToolAPI       ToolType = "api"       // HTTP API endpoint
+	ToolWebhook   ToolType = "webhook"   // Event handler registration
+	ToolDeploy    ToolType = "deploy"    // Cloud deployment
+	ToolComposite ToolType = "composite" // Aggregate of multiple tools
+)
+
+// assetToToolType maps feature asset types to tool types.
+var assetToToolType = map[AssetType]ToolType{
+	AssetCLICommand:   ToolCLI,
+	AssetAPIEndpoint:  ToolAPI,
+	AssetWebhookEvent: ToolWebhook,
+	AssetCloudDeploy:  ToolDeploy,
+	AssetFeature:      ToolComposite,
+	AssetStep:         ToolComposite,
+	AssetUseCase:      ToolComposite,
+}
+
+// ToolParam describes an input or output parameter of a tool.
+type ToolParam struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"` // string, number, boolean, object, array
+	Required bool   `json:"required"`
+}
+
+// ToolSpec maps a feature to an executable tool invocation.
+// This is the Level 4 object in the functor chain.
+type ToolSpec struct {
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	ToolType    ToolType  `json:"tool_type"`
+	Invocation  string    `json:"invocation,omitempty"`  // CLI command, HTTP method+path, event name
+	Tier        int       `json:"tier"`                  // Graph hierarchy tier (0-3)
+	Score       float64   `json:"score"`
+	Inputs      []ToolParam `json:"inputs,omitempty"`
+	Outputs     []ToolParam `json:"outputs,omitempty"`
+	DependsOn   []string  `json:"depends_on,omitempty"`  // Tool names this depends on
+}
+
+// FeatureToToolSpec converts a scored feature into a tool specification.
+// If fg is non-nil, dependency edges from the graph populate DependsOn.
+func FeatureToToolSpec(sf *ScoredFeature, fg *FeatureGraph) ToolSpec {
+	tt := assetToToolType[sf.AssetType]
+
+	ts := ToolSpec{
+		Name:        sf.Identifier,
+		Description: sf.Detail,
+		ToolType:    tt,
+		Tier:        tierOrder[sf.AssetType],
+		Score:       sf.Score,
+	}
+
+	// Derive invocation from asset type
+	switch sf.AssetType {
+	case AssetCLICommand:
+		ts.Invocation = sf.Identifier
+		ts.Inputs = parseCLIParams(sf.Identifier)
+	case AssetAPIEndpoint:
+		ts.Invocation = sf.Identifier
+		ts.Inputs, ts.Outputs = parseAPIParams(sf.Detail)
+	case AssetWebhookEvent:
+		ts.Invocation = sf.Identifier
+		ts.Outputs = []ToolParam{{Name: "event_payload", Type: "object", Required: true}}
+	case AssetCloudDeploy:
+		ts.Invocation = sf.Identifier
+	}
+
+	// Populate dependencies from graph edges
+	if fg != nil {
+		key := tupleKey(sf)
+		if nodeID, ok := fg.nodeByTuple[key]; ok {
+			edges := fg.Store.EdgesFrom(nodeID)
+			for _, e := range edges {
+				if e.EdgeType == EdgeRequires {
+					if dep := fg.tupleByNode[e.TargetID]; dep != nil {
+						ts.DependsOn = append(ts.DependsOn, dep.Identifier)
+					}
+				}
+			}
+		}
+	}
+
+	return ts
+}
+
+// parseCLIParams extracts parameters from a CLI command string.
+func parseCLIParams(cmd string) []ToolParam {
+	var params []ToolParam
+	parts := strings.Fields(cmd)
+	for _, p := range parts {
+		if strings.HasPrefix(p, "--") {
+			name := strings.TrimPrefix(p, "--")
+			if eqIdx := strings.IndexByte(name, '='); eqIdx > 0 {
+				name = name[:eqIdx]
+			}
+			params = append(params, ToolParam{Name: name, Type: "string", Required: false})
+		}
+	}
+	return params
+}
+
+// parseAPIParams extracts input/output parameters from an API snippet.
+// Tries structured curl body parsing first; falls back to generic heuristics.
+func parseAPIParams(detail string) (inputs, outputs []ToolParam) {
+	// Try structured curl parsing first
+	if body := ParseCurlBody(detail); body != "" {
+		inputs = InferJSONFieldTypes(body)
+		if inputs != nil {
+			for i := range inputs {
+				inputs[i].Required = true
+			}
+			outputs = append(outputs, ToolParam{Name: "response", Type: "object"})
+			return
+		}
+	}
+	// Fallback: existing behavior for non-curl detail strings
+	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "post") || strings.Contains(lower, "put") {
+		inputs = append(inputs, ToolParam{Name: "request_body", Type: "object", Required: true})
+	}
+	outputs = append(outputs, ToolParam{Name: "response", Type: "object", Required: true})
+	return
+}
+
+// ---- Provenance Chain (traces items through all levels) ----
+
+// ProvenanceChain traces an item back through all aggregation levels.
+// Each non-nil reference is a waypoint in the functor chain.
+type ProvenanceChain struct {
+	Level         AggregationLevel `json:"level"`
+	TripleRef     *TripleRef       `json:"triple,omitempty"`
+	TensorRef     *TensorRef       `json:"tensor,omitempty"`
+	CoordinateRef *CoordinateRef   `json:"coordinate,omitempty"`
+	GraphRef      *GraphRef        `json:"graph,omitempty"`
+	ToolRef       *ToolRef         `json:"tool,omitempty"`
+}
+
+// TripleRef references a specific (service, action, object) triple.
+type TripleRef struct {
+	Service string  `json:"service"`
+	Action  string  `json:"action"`
+	Object  string  `json:"object"`
+	Weight  float64 `json:"weight"`
+}
+
+// TensorRef references a cell in the S×A×O tensor.
+type TensorRef struct {
+	ServiceIdx int     `json:"service_idx"`
+	ActionIdx  int     `json:"action_idx"`
+	ObjectIdx  int     `json:"object_idx"`
+	Value      float64 `json:"value"`
+}
+
+// CoordinateRef references a Tucker-derived latent coordinate.
+type CoordinateRef struct {
+	Name          string  `json:"name"`
+	LatentIndex   int     `json:"latent_index"`
+	ServiceWeight float64 `json:"service_weight"`
+	ActionLoading float64 `json:"action_loading"`
+	Mass          float64 `json:"mass"`
+	Damping       float64 `json:"damping"`
+}
+
+// GraphRef references a node in the feature knowledge graph.
+type GraphRef struct {
+	NodeID   string  `json:"node_id"`
+	NodeType string  `json:"node_type"`
+	Tier     int     `json:"tier"`
+	Score    float64 `json:"score"`
+}
+
+// ToolRef references a tool specification.
+type ToolRef struct {
+	ToolName string   `json:"tool_name"`
+	ToolType ToolType `json:"tool_type"`
+}
+
+// BuildProvenanceChain traces a scored feature back through all aggregation levels.
+func BuildProvenanceChain(
+	sf *ScoredFeature,
+	coordName string,
+	dc *DiscoveredCoordinate,
+	tensor *Tensor3,
+	fg *FeatureGraph,
+	ts *ToolSpec,
+) ProvenanceChain {
+	pc := ProvenanceChain{Level: LevelRequirement}
+
+	// Level 0: Triple ref — find best matching triple via service+verb
+	if dc != nil {
+		for _, st := range dc.SourceTriples {
+			if st.Service == sf.Service && st.Action == sf.Verb {
+				obj := st.Input
+				if st.Output != "" {
+					obj = st.Output
+				}
+				pc.TripleRef = &TripleRef{
+					Service: st.Service,
+					Action:  st.Action,
+					Object:  obj,
+					Weight:  st.Weight,
+				}
+				break
+			}
+		}
+		// Fallback: use service match alone
+		if pc.TripleRef == nil {
+			for _, st := range dc.SourceTriples {
+				if st.Service == sf.Service {
+					obj := st.Input
+					if st.Output != "" {
+						obj = st.Output
+					}
+					pc.TripleRef = &TripleRef{
+						Service: st.Service,
+						Action:  st.Action,
+						Object:  obj,
+						Weight:  st.Weight,
+					}
+					break
+				}
+			}
+		}
+	}
+
+	// Level 1: Tensor ref — find the tensor cell
+	if tensor != nil && pc.TripleRef != nil {
+		svcIdx := indexMap(tensor.Services)
+		actIdx := indexMap(tensor.Actions)
+		objIdx := indexMap(tensor.Objects)
+
+		si, hasSvc := svcIdx[pc.TripleRef.Service]
+		ai, hasAct := actIdx[pc.TripleRef.Action]
+		oi, hasObj := objIdx[pc.TripleRef.Object]
+
+		if hasSvc && hasAct && hasObj {
+			idx := si*tensor.DimA*tensor.DimO + ai*tensor.DimO + oi
+			val := 0.0
+			if idx >= 0 && idx < len(tensor.Data) {
+				val = tensor.Data[idx]
+			}
+			pc.TensorRef = &TensorRef{
+				ServiceIdx: si,
+				ActionIdx:  ai,
+				ObjectIdx:  oi,
+				Value:      val,
+			}
+		}
+	}
+
+	// Level 2: Coordinate ref
+	if dc != nil {
+		svcIdx := 0
+		svcWeight := 0.0
+		actIdx := 0
+		actLoading := 0.0
+
+		if tensor != nil {
+			sidx := indexMap(tensor.Services)
+			aidx := indexMap(tensor.Actions)
+			if si, ok := sidx[sf.Service]; ok && si < len(dc.ServiceWeights) {
+				svcIdx = si
+				svcWeight = dc.ServiceWeights[si]
+			}
+			if ai, ok := aidx[sf.Verb]; ok && ai < len(dc.ActionLoadings) {
+				actIdx = ai
+				actLoading = dc.ActionLoadings[ai]
+			}
+		}
+		_ = svcIdx
+		_ = actIdx
+
+		pc.CoordinateRef = &CoordinateRef{
+			Name:          coordName,
+			LatentIndex:   dc.LatentIndex,
+			ServiceWeight: round4(svcWeight),
+			ActionLoading: round4(actLoading),
+			Mass:          dc.Mass,
+			Damping:       dc.Damping,
+		}
+	}
+
+	// Level 3: Graph ref
+	if fg != nil {
+		key := tupleKey(sf)
+		if nodeID, ok := fg.nodeByTuple[key]; ok {
+			node := fg.Store.GetNode(nodeID)
+			if node != nil {
+				pc.GraphRef = &GraphRef{
+					NodeID:   nodeID,
+					NodeType: string(node.NodeType),
+					Tier:     tierOrder[sf.AssetType],
+					Score:    sf.Score,
+				}
+			}
+		}
+	}
+
+	// Level 4: Tool ref
+	if ts != nil {
+		pc.ToolRef = &ToolRef{
+			ToolName: ts.Name,
+			ToolType: ts.ToolType,
+		}
+	}
+
+	return pc
+}
+
+// ---- Requirements Document (Level 5) ----
+
+// RequirementsDoc is the complete output with full provenance at every level.
+// This is the terminal object in the functor chain.
+type RequirementsDoc struct {
+	Schema      AggregationSchema         `json:"schema"`
+	Metadata    RequirementsMetadata       `json:"metadata"`
+	Coordinates []CoordinateRequirement    `json:"coordinates"`
+	Phases      []PhaseRequirement         `json:"phases,omitempty"`
+	Provenance  ProvenanceSummary          `json:"provenance"`
+}
+
+// RequirementsMetadata captures pipeline-level statistics.
+type RequirementsMetadata struct {
+	Name              string  `json:"name"`
+	GeneratedAt       string  `json:"generated_at"`
+	SchemaVersion     string  `json:"schema_version"`
+	TensorDimensions  [3]int  `json:"tensor_dimensions"`
+	TensorDensity     float64 `json:"tensor_density"`
+	ExplainedVariance float64 `json:"explained_variance,omitempty"`
+	TotalAction       float64 `json:"total_action,omitempty"`
+}
+
+// CoordinateRequirement groups all requirements for one latent coordinate.
+type CoordinateRequirement struct {
+	Name         string           `json:"name"`
+	DisplayName  string           `json:"display_name"`
+	Mass         float64          `json:"mass"`
+	Damping      float64          `json:"damping"`
+	GraphMetrics *GraphMetrics    `json:"graph_metrics,omitempty"`
+	Tools        []ToolSpec       `json:"tools"`
+	Items        []RequirementItem `json:"items"`
+}
+
+// RequirementItem is a single actionable requirement with full provenance.
+type RequirementItem struct {
+	ID                 string          `json:"id"`
+	Title              string          `json:"title"`
+	Description        string          `json:"description"`
+	Tier               int             `json:"tier"`       // 0-3 from graph hierarchy
+	AssetType          string          `json:"asset_type"`
+	Score              float64         `json:"score"`
+	Provenance         ProvenanceChain `json:"provenance"`
+	DependsOn          []string        `json:"depends_on,omitempty"`
+	MVPPath            []string        `json:"mvp_path,omitempty"`            // for products: backward requires chain
+	AcceptanceCriteria string          `json:"acceptance_criteria,omitempty"` // from UseCaseMeta.Problem
+}
+
+// PhaseRequirement maps solver phases to coordinate progress.
+type PhaseRequirement struct {
+	Phase       int                `json:"phase"`
+	TimeRange   [2]float64         `json:"time_range"`
+	Coordinates []PhaseCoordinate  `json:"coordinates"`
+}
+
+// PhaseCoordinate tracks one coordinate's progress in a phase.
+type PhaseCoordinate struct {
+	Name      string  `json:"name"`
+	Start     float64 `json:"start"`
+	End       float64 `json:"end"`
+	Delta     float64 `json:"delta"`
+	Force     float64 `json:"force"`
+	ItemCount int     `json:"item_count"` // requirements active in this phase
+}
+
+// ProvenanceSummary is the audit trail summary — counts at each level.
+type ProvenanceSummary struct {
+	TripleCount      int     `json:"triple_count"`
+	TensorNonzeros   int     `json:"tensor_nonzeros"`
+	CoordinateCount  int     `json:"coordinate_count"`
+	GraphNodeCount   int     `json:"graph_node_count"`
+	GraphEdgeCount   int     `json:"graph_edge_count"`
+	ToolCount        int     `json:"tool_count"`
+	RequirementCount int     `json:"requirement_count"`
+	SignalFidelity   float64 `json:"signal_fidelity"` // estimated % of signal preserved
+}
+
+// ---- Builder: the composed functor ----
+
+// BuildRequirementsDoc constructs a full requirements doc by composing
+// the functor chain: PlanResult → ToolSpecs → RequirementItems → Doc.
+//
+// This is F = F_req ∘ F_tool ∘ F_graph ∘ F_coord ∘ F_tensor ∘ F_triple
+// applied to the PlanResult.
+func BuildRequirementsDoc(result *PlanResult, schema AggregationSchema) *RequirementsDoc {
+	if result == nil {
+		return &RequirementsDoc{Schema: schema}
+	}
+
+	doc := &RequirementsDoc{
+		Schema: schema,
+		Metadata: RequirementsMetadata{
+			Name:          result.ProblemSpec["name"].(string),
+			GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
+			SchemaVersion: schema.Version,
+		},
+	}
+
+	// Populate tensor metadata
+	if result.Tensor != nil {
+		doc.Metadata.TensorDimensions = [3]int{
+			result.Tensor.DimS,
+			result.Tensor.DimA,
+			result.Tensor.DimO,
+		}
+		doc.Metadata.TensorDensity = round4(result.Tensor.Density())
+	}
+
+	// Look up coordinate-level discovered data
+	dcByName := make(map[string]*DiscoveredCoordinate)
+	for i := range result.DiscoveredCoordinates {
+		dcByName[result.DiscoveredCoordinates[i].Name] = &result.DiscoveredCoordinates[i]
+	}
+
+	// Graph-level config
+	graphCfg := schema.Levels[LevelGraph]
+	toolCfg := schema.Levels[LevelTool]
+	reqCfg := schema.Levels[LevelRequirement]
+
+	totalGraphNodes := 0
+	totalGraphEdges := 0
+	totalTools := 0
+	totalReqs := 0
+
+	// Build per-coordinate requirements
+	for _, coord := range result.Coordinates {
+		cr := CoordinateRequirement{
+			Name:        coord.Name,
+			DisplayName: coord.Name,
+			Mass:        coord.Mass,
+			Damping:     coord.Damping,
+		}
+
+		// Use display name from feature registry
+		var cf *CoordinateFeatures
+		if result.CoordinateFeatures != nil {
+			cf = result.CoordinateFeatures[coord.Name]
+			if cf != nil && cf.DisplayName != "" {
+				cr.DisplayName = cf.DisplayName
+			}
+		}
+
+		// Graph metrics
+		var fg *FeatureGraph
+		if result.FeatureGraphs != nil {
+			fg = result.FeatureGraphs[coord.Name]
+			if fg != nil {
+				metrics := fg.ComputeMetrics()
+				cr.GraphMetrics = &metrics
+				totalGraphNodes += metrics.NodeCount
+				totalGraphEdges += metrics.EdgeCount
+			}
+		}
+
+		// Get discovered coordinate for provenance
+		dc := dcByName[coord.Name]
+
+		// F_tool: ScoredFeature → ToolSpec
+		// F_req:  ScoredFeature + ToolSpec → RequirementItem
+		if cf != nil {
+			scored := applySchemaFilter(cf.Scored, graphCfg, toolCfg)
+
+			for i, sf := range scored {
+				// Level 4: ToolSpec
+				ts := FeatureToToolSpec(&sf, fg)
+
+				// Apply tool-level pruning
+				if ts.Score < toolCfg.WeightFloor {
+					continue
+				}
+
+				cr.Tools = append(cr.Tools, ts)
+				totalTools++
+
+				// Level 5: RequirementItem
+				provenance := BuildProvenanceChain(&sf, coord.Name, dc, result.Tensor, fg, &ts)
+
+				item := RequirementItem{
+					ID:          fmt.Sprintf("%s-%d", coord.Name, i),
+					Title:       sf.Identifier,
+					Description: sf.Detail,
+					Tier:        tierOrder[sf.AssetType],
+					AssetType:   string(sf.AssetType),
+					Score:       sf.Score,
+					Provenance:  provenance,
+					DependsOn:   ts.DependsOn,
+				}
+
+				// MVP path for products
+				if sf.AssetType == AssetUseCase && fg != nil {
+					key := tupleKey(&sf)
+					if nodeID, ok := fg.nodeByTuple[key]; ok {
+						path := fg.MVPPath(nodeID)
+						for _, n := range path {
+							item.MVPPath = append(item.MVPPath, n.Label)
+						}
+					}
+				}
+
+				// Acceptance criteria from use case Problem field
+				if sf.AssetType == AssetUseCase && result.UseCaseMetadata != nil {
+					for _, ucm := range result.UseCaseMetadata {
+						if ucm.Title == sf.Identifier && ucm.Service == sf.Service {
+							item.AcceptanceCriteria = ucm.Problem
+							break
+						}
+					}
+				}
+
+				cr.Items = append(cr.Items, item)
+				totalReqs++
+			}
+		}
+
+		// Apply max items limit
+		if reqCfg.MaxItems > 0 && len(cr.Items) > reqCfg.MaxItems {
+			cr.Items = cr.Items[:reqCfg.MaxItems]
+		}
+
+		doc.Coordinates = append(doc.Coordinates, cr)
+	}
+
+	// Provenance summary
+	tripleCount := 0
+	for _, dc := range result.DiscoveredCoordinates {
+		tripleCount += len(dc.SourceTriples)
+	}
+	tensorNonzeros := 0
+	if result.Tensor != nil {
+		for _, v := range result.Tensor.Data {
+			if v != 0 {
+				tensorNonzeros++
+			}
+		}
+	}
+
+	// Signal fidelity estimate: what fraction of information survives each level
+	// Compounded: fidelity ≈ ∏(items_out / items_in) across levels
+	fidelity := estimateSignalFidelity(tripleCount, tensorNonzeros, len(result.DiscoveredCoordinates), totalGraphNodes, totalReqs)
+
+	doc.Provenance = ProvenanceSummary{
+		TripleCount:      tripleCount,
+		TensorNonzeros:   tensorNonzeros,
+		CoordinateCount:  len(result.DiscoveredCoordinates),
+		GraphNodeCount:   totalGraphNodes,
+		GraphEdgeCount:   totalGraphEdges,
+		ToolCount:        totalTools,
+		RequirementCount: totalReqs,
+		SignalFidelity:   fidelity,
+	}
+
+	return doc
+}
+
+// applySchemaFilter applies pruning thresholds from the aggregation schema
+// to a scored feature list. Returns the filtered list.
+func applySchemaFilter(scored []ScoredFeature, graphCfg, toolCfg LevelConfig) []ScoredFeature {
+	if len(scored) == 0 {
+		return scored
+	}
+
+	// Apply weight floor from graph level
+	var filtered []ScoredFeature
+	for _, sf := range scored {
+		if sf.Score >= graphCfg.WeightFloor {
+			filtered = append(filtered, sf)
+		}
+	}
+
+	if len(filtered) == 0 {
+		return filtered
+	}
+
+	// Apply cumulative score pruning (graph level threshold)
+	totalScore := 0.0
+	for _, sf := range filtered {
+		totalScore += sf.Score
+	}
+	if totalScore == 0 {
+		return filtered
+	}
+
+	cumulative := 0.0
+	cutoff := len(filtered)
+	for i, sf := range filtered {
+		cumulative += sf.Score
+		if cumulative/totalScore >= graphCfg.PruneThreshold {
+			cutoff = i + 1
+			break
+		}
+	}
+
+	return filtered[:cutoff]
+}
+
+// estimateSignalFidelity computes a rough estimate of how much original signal
+// survives through the functor chain. Each transition has an information loss
+// ratio; the product gives the compound fidelity.
+func estimateSignalFidelity(triples, tensorNZ, coords, graphNodes, reqs int) float64 {
+	if triples == 0 {
+		return 0.0
+	}
+
+	// Level 0→1: triples → tensor nonzeros (many-to-one via canonicalization)
+	r01 := 1.0
+	if triples > 0 && tensorNZ > 0 {
+		r01 = math.Min(1.0, float64(tensorNZ)/float64(triples))
+	}
+
+	// Level 1→2: tensor → coordinates (compression via Tucker)
+	r12 := 1.0
+	if tensorNZ > 0 && coords > 0 {
+		// Tucker compresses O(S*A*O) → O(rank_s*rank_a*rank_o)
+		// Use explained variance as proxy if available
+		r12 = math.Min(1.0, float64(coords)*5.0/float64(tensorNZ))
+	}
+
+	// Level 2→3: coordinates → graph nodes (expansion)
+	r23 := 1.0
+	if coords > 0 && graphNodes > 0 {
+		r23 = math.Min(1.0, float64(graphNodes)/float64(coords*10))
+	}
+
+	// Level 3→5: graph nodes → requirements (pruning)
+	r35 := 1.0
+	if graphNodes > 0 && reqs > 0 {
+		r35 = math.Min(1.0, float64(reqs)/float64(graphNodes))
+	}
+
+	fidelity := r01 * r12 * r23 * r35
+	return round4(math.Min(1.0, math.Max(0.0, fidelity)))
+}
+
+// ---- Trajectory Injection (adds solver phase data) ----
+
+// TrajectoryData holds parsed solver output for injection into requirements.
+type TrajectoryData struct {
+	Name        string          `json:"name"`
+	Action      float64         `json:"action"`
+	Converged   bool            `json:"converged"`
+	Iterations  int             `json:"iterations"`
+	Coordinates []TrajCoord     `json:"coordinates"`
+	Phases      []TrajPhase     `json:"phases"`
+}
+
+// TrajCoord holds one coordinate's trajectory values.
+type TrajCoord struct {
+	Name   string    `json:"name"`
+	Values []float64 `json:"values"`
+}
+
+// TrajPhase holds one phase from the solver output.
+type TrajPhase struct {
+	Phase        int       `json:"phase"`
+	Time         []float64 `json:"time"`
+	ActiveCoords []struct {
+		Name  string  `json:"name"`
+		Start float64 `json:"start"`
+		End   float64 `json:"end"`
+		Delta float64 `json:"delta"`
+	} `json:"active_coords"`
+	Forces map[string]float64 `json:"forces"`
+}
+
+// InjectTrajectory populates the Phases field of a RequirementsDoc from
+// solver trajectory data. Also sets TotalAction in metadata.
+func InjectTrajectory(doc *RequirementsDoc, traj TrajectoryData) {
+	if doc == nil {
+		return
+	}
+
+	doc.Metadata.TotalAction = traj.Action
+
+	// Build item count per coordinate
+	itemCounts := make(map[string]int)
+	for _, cr := range doc.Coordinates {
+		itemCounts[cr.Name] = len(cr.Items)
+	}
+
+	for _, tp := range traj.Phases {
+		phase := PhaseRequirement{
+			Phase: tp.Phase,
+		}
+		if len(tp.Time) >= 2 {
+			phase.TimeRange = [2]float64{tp.Time[0], tp.Time[1]}
+		}
+
+		for _, ac := range tp.ActiveCoords {
+			pc := PhaseCoordinate{
+				Name:      ac.Name,
+				Start:     ac.Start,
+				End:       ac.End,
+				Delta:     ac.Delta,
+				Force:     tp.Forces[ac.Name],
+				ItemCount: itemCounts[ac.Name],
+			}
+			phase.Coordinates = append(phase.Coordinates, pc)
+		}
+
+		doc.Phases = append(doc.Phases, phase)
+	}
+}
+
+// ---- Schema Introspection ----
+
+// SchemaLevels returns a human-readable description of each level in the schema.
+func SchemaLevels(schema AggregationSchema) []map[string]any {
+	levels := []struct {
+		level AggregationLevel
+		desc  string
+	}{
+		{LevelTriple, "Raw (Service, Action, Object) triples — the fundamental degrees of freedom"},
+		{LevelTensor, "S×A×O tensor occupancy with TF-IDF confidence weights"},
+		{LevelCoordinate, "Tucker HOSVD latent coordinates with mass and damping parameters"},
+		{LevelGraph, "Feature knowledge graph — 4-tier hierarchy with typed dependency edges"},
+		{LevelTool, "Executable tool specifications with I/O schemas and dependency chains"},
+		{LevelRequirement, "Phased, auditable requirements with full provenance back to triples"},
+	}
+
+	var out []map[string]any
+	for _, l := range levels {
+		entry := map[string]any{
+			"level":       int(l.level),
+			"name":        l.level.String(),
+			"description": l.desc,
+		}
+		if cfg, ok := schema.Levels[l.level]; ok {
+			entry["config"] = map[string]any{
+				"prune_threshold": cfg.PruneThreshold,
+				"merge_threshold": cfg.MergeThreshold,
+				"weight_floor":    cfg.WeightFloor,
+				"max_items":       cfg.MaxItems,
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// ---- Functor Composition Verification ----
+
+// VerifyProvenance checks that a RequirementsDoc has complete provenance chains.
+// Returns the count of items with complete chains and the count with gaps.
+func VerifyProvenance(doc *RequirementsDoc) (complete, gaps int) {
+	for _, cr := range doc.Coordinates {
+		for _, item := range cr.Items {
+			pc := item.Provenance
+			if pc.TripleRef != nil && pc.CoordinateRef != nil && pc.GraphRef != nil && pc.ToolRef != nil {
+				complete++
+			} else {
+				gaps++
+			}
+		}
+	}
+	return
+}
+
+// ---- Sort helpers ----
+
+// sortToolsByTierThenScore sorts tools: lower tier first (primitives before products),
+// then by score descending within tier.
+func sortToolsByTierThenScore(tools []ToolSpec) {
+	sort.Slice(tools, func(i, j int) bool {
+		if tools[i].Tier != tools[j].Tier {
+			return tools[i].Tier < tools[j].Tier
+		}
+		return tools[i].Score > tools[j].Score
+	})
+}
+
+// sortItemsByTierThenScore sorts requirement items by tier then score.
+func sortItemsByTierThenScore(items []RequirementItem) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Tier != items[j].Tier {
+			return items[i].Tier < items[j].Tier
+		}
+		return items[i].Score > items[j].Score
+	})
+}

@@ -18,31 +18,54 @@ const (
 
 // PlanConfig controls ProblemSpec generation.
 type PlanConfig struct {
-	Name           string        // Problem name
-	Description    string        // Problem description
-	InitialDefault float64       // Default initial coordinate value (0.0 = greenfield)
-	FinalDefault   float64       // Default target coordinate value
-	NumSteps       int           // Solver discretization steps
-	NumPhases      int           // Number of phases to extract
-	T              float64       // Total time horizon
-	GoalStrength   float64       // Solver goal strength
-	WallStrength   float64       // Solver wall/boundary strength
-	DiscoveryMode  DiscoveryMode // Coordinate discovery mode
+	Name           string           // Problem name
+	Description    string           // Problem description
+	InitialDefault float64          // Default initial coordinate value (0.0 = greenfield)
+	FinalDefault   float64          // Default target coordinate value
+	NumSteps       int              // Solver discretization steps
+	NumPhases      int              // Number of phases to extract
+	T              float64          // Total time horizon
+	GoalStrength   float64          // Solver goal strength
+	WallStrength   float64          // Solver wall/boundary strength
+	DiscoveryMode  DiscoveryMode    // Coordinate discovery mode
+	RankOverride   *[3]int          // Optional Tucker rank override [s, a, o]
+	Enrichment     EnrichmentConfig // TF-IDF + embedding enrichment (default: disabled)
+
+	// Tunable parameters (defaults match prior hardcoded values → zero behavior change)
+	ActionBonusMult           float64 // registry scoring: action loading bonus (default: 0.3)
+	GraphRequiresCap          int     // max requires edges per parent (default: 3)
+	GraphEnablesScoreFloor    float64 // min score for enables edges (default: 0.3)
+	GraphMassDepthFactor      float64 // mass modulation from graph depth (default: 0.3)
+	GraphDampingDensityFactor float64 // damping modulation from graph density (default: 0.4)
+	MassSVMultiplier          float64 // mass from singular value spectrum (default: 2.0)
+	DampingEntropyMultiplier  float64 // damping from service entropy (default: 3.0)
+	MergeEmptyCoords          bool    // merge empty coordinates into neighbors (default: false)
+	AllowSharedPrereqs        bool    // render cross-coord dependencies (default: false)
+
+	// Structured use-case-first extraction (default: disabled)
+	StructuredExtraction StructuredExtractionConfig
 }
 
 // DefaultPlanConfig returns sensible defaults.
 func DefaultPlanConfig() PlanConfig {
 	return PlanConfig{
-		Name:           "auto-generated",
-		Description:    "Coordinates extracted from use case text",
-		InitialDefault: 0.0,
-		FinalDefault:   0.90,
-		NumSteps:       25,
-		NumPhases:      5,
-		T:              2.0,
-		GoalStrength:   8.0,
-		WallStrength:   50.0,
-		DiscoveryMode:  ModeAuto,
+		Name:                      "auto-generated",
+		Description:               "Coordinates extracted from use case text",
+		InitialDefault:            0.0,
+		FinalDefault:              0.90,
+		NumSteps:                  25,
+		NumPhases:                 5,
+		T:                         2.0,
+		GoalStrength:              8.0,
+		WallStrength:              50.0,
+		DiscoveryMode:             ModeAuto,
+		ActionBonusMult:           0.3,
+		GraphRequiresCap:          3,
+		GraphEnablesScoreFloor:    0.3,
+		GraphMassDepthFactor:      0.3,
+		GraphDampingDensityFactor: 0.4,
+		MassSVMultiplier:          2.0,
+		DampingEntropyMultiplier:  3.0,
 	}
 }
 
@@ -87,10 +110,15 @@ type PlanResult struct {
 	Coordinates            []CoordinateSpec        `json:"coordinates"`
 	RankAnalysis           *RankAnalysis           `json:"rank_analysis,omitempty"`
 	DiscoveredCoordinates  []DiscoveredCoordinate  `json:"discovered_coordinates,omitempty"`
+	UseCaseMetadata        map[string]*UseCaseMeta `json:"use_case_metadata,omitempty"`
+	FeatureRegistry        *FeatureRegistry                      `json:"-"`
+	CoordinateFeatures     map[string]*CoordinateFeatures        `json:"-"`
+	FeatureGraphs          map[string]*FeatureGraph              `json:"-"`
 }
 
 // BuildProblemSpec assembles a ProblemSpec from DAG analysis, scores, and optional Tucker decomposition.
-func BuildProblemSpec(dag *FlowDAG, scores []NodeScore, tucker *TuckerResult, triples *TripleSet, config PlanConfig) *PlanResult {
+// metadata is optional — non-nil when coming from mission pipeline.
+func BuildProblemSpec(dag *FlowDAG, scores []NodeScore, tucker *TuckerResult, triples *TripleSet, config PlanConfig, metadata map[string]*UseCaseMeta) *PlanResult {
 	// Build per-service scores
 	svcRanks := RankServices(dag, scores)
 	svcRankMap := make(map[string]ServiceRank)
@@ -140,6 +168,9 @@ func BuildProblemSpec(dag *FlowDAG, scores []NodeScore, tucker *TuckerResult, tr
 	}
 	if len(couplings) > 0 {
 		spec["couplings"] = couplingsToMaps(couplings)
+	}
+	if len(discoveredCoords) > 0 {
+		spec["coordinate_context"] = discoveredCoordsToContext(discoveredCoords, metadata)
 	}
 
 	return &PlanResult{
@@ -519,6 +550,67 @@ func couplingsToMaps(couplings []CouplingSpec) []map[string]any {
 	return out
 }
 
+func discoveredCoordsToContext(dcs []DiscoveredCoordinate, metadata map[string]*UseCaseMeta) []map[string]any {
+	out := make([]map[string]any, len(dcs))
+	for i, dc := range dcs {
+		m := map[string]any{
+			"name":         dc.CoordinateSpec.Name,
+			"latent_index": dc.LatentIndex,
+			"tags":         dc.Tags,
+		}
+		if dc.Input != "" {
+			m["input"] = dc.Input
+		}
+		if dc.Output != "" {
+			m["output"] = dc.Output
+		}
+		if len(dc.SourceTriples) > 0 {
+			triples := make([]map[string]any, len(dc.SourceTriples))
+			for j, st := range dc.SourceTriples {
+				t := map[string]any{
+					"service": st.Service,
+					"action":  st.Action,
+					"weight":  st.Weight,
+				}
+				if st.Input != "" {
+					t["input"] = st.Input
+				}
+				if st.Output != "" {
+					t["output"] = st.Output
+				}
+				if st.UseCaseTitle != "" {
+					t["usecase_title"] = st.UseCaseTitle
+				}
+				// Attach full use case metadata if available
+				if metadata != nil {
+					key := MetadataKeyFromSource(st)
+					if ucm, ok := metadata[key]; ok {
+						uc := map[string]any{
+							"title":   ucm.Title,
+							"problem": ucm.Problem,
+							"solution": ucm.Solution,
+						}
+						if ucm.CLISnippet != "" {
+							uc["cli"] = ucm.CLISnippet
+						}
+						if ucm.APISnippet != "" {
+							uc["api"] = ucm.APISnippet
+						}
+						if len(ucm.WebhookEvents) > 0 {
+							uc["webhooks"] = ucm.WebhookEvents
+						}
+						t["use_case"] = uc
+					}
+				}
+				triples[j] = t
+			}
+			m["source_triples"] = triples
+		}
+		out[i] = m
+	}
+	return out
+}
+
 // ---- Utility ----
 
 func jaccardSimilarity(a, b map[string]bool) float64 {
@@ -551,15 +643,9 @@ func appendUnique(slice []string, val string) []string {
 	return append(slice, val)
 }
 
-// RunPipeline executes the full extraction pipeline: text → triples → DAG → tensor → scores → ProblemSpec.
-func RunPipeline(text string, config PlanConfig) *PlanResult {
-	// Step 1: Extract triples
-	triples := ExtractTriplesMultiService(text)
-	if len(triples.Triples) == 0 {
-		// Try single-service extraction
-		triples = ExtractTriples(text, config.Name)
-	}
-
+// runPipelineFromTriples executes steps 2-7 of the pipeline from pre-extracted triples.
+// metadata is optional — non-nil when coming from mission pipeline.
+func runPipelineFromTriples(triples *TripleSet, config PlanConfig, metadata map[string]*UseCaseMeta) *PlanResult {
 	// Step 2: Build flow DAG (uses raw triples — no compression)
 	dag := BuildFlowDAG(triples)
 
@@ -572,7 +658,16 @@ func RunPipeline(text string, config PlanConfig) *PlanResult {
 	// Step 5: Rank selection + Tucker decomposition (optional — graceful degradation)
 	var tucker *TuckerResult
 	var rankAnalysis *RankAnalysis
-	if ra := SelectRanksOrSkip(tensor); ra != nil {
+	if config.RankOverride != nil {
+		// Use explicit rank override (from regression loop)
+		rankAnalysis = &RankAnalysis{Ranks: *config.RankOverride}
+		tucker, _ = tensor.DecomposeWithRanks(*config.RankOverride)
+		// Backfill spectra for rank adjustment suggestions
+		if spectrum := SelectRanksOrSkip(tensor); spectrum != nil {
+			rankAnalysis.Spectra = spectrum.Spectra
+			rankAnalysis.Methods = spectrum.Methods
+		}
+	} else if ra := SelectRanksOrSkip(tensor); ra != nil {
 		rankAnalysis = ra
 		tucker, _ = tensor.DecomposeWithRanks(ra.Ranks)
 	}
@@ -584,8 +679,266 @@ func RunPipeline(text string, config PlanConfig) *PlanResult {
 	scores := ScoreNodes(dag)
 
 	// Step 7: Build ProblemSpec
-	result := BuildProblemSpec(dag, scores, tucker, triples, config)
+	result := BuildProblemSpec(dag, scores, tucker, triples, config, metadata)
 	result.Tensor = tensor
 	result.RankAnalysis = rankAnalysis
+	if metadata != nil {
+		result.UseCaseMetadata = metadata
+	}
 	return result
+}
+
+// runEnrichedPipelineFromTriples executes the enriched pipeline variant:
+// TF-IDF confidence modulation → soft compress → enriched tensor → Tucker.
+// Falls back to standard pipeline if enrichment produces no triples.
+func runEnrichedPipelineFromTriples(triples *TripleSet, services []MissionService, lens string, config PlanConfig, metadata map[string]*UseCaseMeta) *PlanResult {
+	cfg := config.Enrichment
+	if !cfg.Enabled {
+		return runPipelineFromTriples(triples, config, metadata)
+	}
+
+	// Set defaults for zero values
+	if cfg.TFIDFAlpha == 0 {
+		cfg.TFIDFAlpha = 0.3
+	}
+	if cfg.VerbMinSim == 0 {
+		cfg.VerbMinSim = 0.6
+	}
+	if cfg.ObjectMinSim == 0 {
+		cfg.ObjectMinSim = 0.5
+	}
+	if cfg.AggregationDecay == 0 {
+		cfg.AggregationDecay = 0.7
+	}
+
+	// Step 1: Build TF-IDF corpus from mission services
+	corpus := BuildCorpus(services, lens)
+
+	// Step 2: Modulate triple confidences with TF-IDF
+	modulated := &TripleSet{
+		Triples: make([]Triple, len(triples.Triples)),
+	}
+	copy(modulated.Triples, triples.Triples)
+	for i := range modulated.Triples {
+		modulated.Triples[i].Confidence = corpus.ModulateConfidence(&modulated.Triples[i], cfg.TFIDFAlpha)
+	}
+	modulated.computeDimensions()
+
+	// Step 3: Build flow DAG (uses raw/modulated triples — no compression)
+	dag := BuildFlowDAG(modulated)
+
+	// Step 4: Soft compress triples using embeddings
+	verbs := NewPrecomputedVerbEmbeddings()
+	objects := NewNgramObjectSimilarity(3, corpus)
+	compressed := CompressTriplesSoft(modulated, verbs, objects)
+
+	if len(compressed.Triples) == 0 {
+		// Fallback to standard pipeline
+		return runPipelineFromTriples(triples, config, metadata)
+	}
+
+	// Step 5: Build enriched tensor (sum-with-decay instead of max)
+	tensor := BuildEnrichedTensor(compressed, cfg)
+
+	// Step 6: Rank selection + Tucker decomposition
+	var tucker *TuckerResult
+	var rankAnalysis *RankAnalysis
+	if config.RankOverride != nil {
+		rankAnalysis = &RankAnalysis{Ranks: *config.RankOverride}
+		tucker, _ = tensor.DecomposeWithRanks(*config.RankOverride)
+		if spectrum := SelectRanksOrSkip(tensor); spectrum != nil {
+			rankAnalysis.Spectra = spectrum.Spectra
+			rankAnalysis.Methods = spectrum.Methods
+		}
+	} else if ra := SelectRanksOrSkip(tensor); ra != nil {
+		rankAnalysis = ra
+		tucker, _ = tensor.DecomposeWithRanks(ra.Ranks)
+	}
+	if tucker == nil {
+		tucker = tensor.DecomposeOrSkip()
+	}
+
+	// Step 7: Score nodes
+	scores := ScoreNodes(dag)
+
+	// Step 8: Build ProblemSpec
+	result := BuildProblemSpec(dag, scores, tucker, triples, config, metadata)
+	result.Tensor = tensor
+	result.RankAnalysis = rankAnalysis
+	if metadata != nil {
+		result.UseCaseMetadata = metadata
+	}
+	return result
+}
+
+// RunPipeline executes the full extraction pipeline: text → triples → DAG → tensor → scores → ProblemSpec.
+func RunPipeline(text string, config PlanConfig) *PlanResult {
+	// Step 1: Extract triples
+	triples := ExtractTriplesMultiService(text)
+	if len(triples.Triples) == 0 {
+		// Try single-service extraction
+		triples = ExtractTriples(text, config.Name)
+	}
+	return runPipelineFromTriples(triples, config, nil)
+}
+
+// RunMissionPipeline runs the extraction pipeline from structured mission data.
+// When Tucker-derived coordinates are discovered, it also builds a feature registry
+// and scores features against each coordinate for transactable report output.
+// When config.Enrichment.Enabled is true, uses TF-IDF + embedding enrichment.
+func RunMissionPipeline(services []MissionService, lens string, config PlanConfig) *PlanResult {
+	var triples *TripleSet
+	var metadata map[string]*UseCaseMeta
+	if config.StructuredExtraction.Enabled {
+		triples, metadata = MissionToTriplesStructured(services, lens, config.StructuredExtraction)
+	} else {
+		triples, metadata = MissionToTriples(services, lens)
+	}
+
+	var result *PlanResult
+	if config.Enrichment.Enabled {
+		result = runEnrichedPipelineFromTriples(triples, services, lens, config, metadata)
+	} else {
+		result = runPipelineFromTriples(triples, config, metadata)
+	}
+
+	// Build feature registry + score against discovered coordinates
+	if len(result.DiscoveredCoordinates) > 0 {
+		registry := BuildFeatureRegistry(services, lens)
+		svcIdx := indexMap(triples.Services)
+		actIdx := indexMap(triples.Actions)
+
+		// Pass 1: Score all tuples against all coordinates
+		coordFeatures := make(map[string]*CoordinateFeatures)
+		for _, dc := range result.DiscoveredCoordinates {
+			cf := ScoreFeaturesForCoordinate(registry, dc, svcIdx, actIdx, config)
+			coordFeatures[dc.Name] = cf
+		}
+
+		// Pass 2: Exclusive assignment (each tuple → best coord only)
+		AssignFeaturesExclusively(coordFeatures)
+
+		// Pass 3: Prune + name
+		for _, dc := range result.DiscoveredCoordinates {
+			cf := coordFeatures[dc.Name]
+			PruneByThreshold(cf, 0.80)
+			cf.DisplayName = NameCoordinateFromFeatures(cf, dc.Name)
+		}
+
+		// Pass 4: Deduplicate names
+		DeduplicateCoordinateNames(coordFeatures)
+
+		// Pass 4.5: Merge empty coordinates (opt-in)
+		if config.MergeEmptyCoords {
+			result.DiscoveredCoordinates = mergeEmptyCoordinates(result.DiscoveredCoordinates, coordFeatures)
+			// Update Coordinates to match
+			newCoords := make([]CoordinateSpec, 0, len(result.DiscoveredCoordinates))
+			for _, dc := range result.DiscoveredCoordinates {
+				newCoords = append(newCoords, dc.CoordinateSpec)
+			}
+			result.Coordinates = newCoords
+		}
+
+		// Pass 5: Build feature graphs and modulate mass/damping
+		featureGraphs := make(map[string]*FeatureGraph)
+		for _, dc := range result.DiscoveredCoordinates {
+			cf := coordFeatures[dc.Name]
+			if cf == nil || len(cf.Scored) == 0 {
+				continue
+			}
+			fg := BuildFeatureGraph(cf, config)
+			featureGraphs[dc.Name] = fg
+			metrics := fg.ComputeMetrics()
+			for i := range result.Coordinates {
+				if result.Coordinates[i].Name == dc.Name {
+					ModulateMassDamping(&result.Coordinates[i], metrics, config)
+					break
+				}
+			}
+		}
+		if len(featureGraphs) > 0 {
+			result.ProblemSpec["coordinates"] = coordsToMaps(result.Coordinates)
+		}
+
+		result.FeatureRegistry = registry
+		result.CoordinateFeatures = coordFeatures
+		result.FeatureGraphs = featureGraphs
+	}
+
+	return result
+}
+
+// mergeEmptyCoordinates redistributes empty coordinates' mass budget to the
+// neighbor with highest cross-loading similarity (cosine of service weight vectors).
+func mergeEmptyCoordinates(coords []DiscoveredCoordinate, coordFeatures map[string]*CoordinateFeatures) []DiscoveredCoordinate {
+	if len(coords) < 2 {
+		return coords
+	}
+
+	var keep []DiscoveredCoordinate
+	var empty []DiscoveredCoordinate
+
+	for _, dc := range coords {
+		cf := coordFeatures[dc.Name]
+		if cf == nil || len(cf.Scored) == 0 {
+			empty = append(empty, dc)
+		} else {
+			keep = append(keep, dc)
+		}
+	}
+
+	if len(empty) == 0 || len(keep) == 0 {
+		return coords
+	}
+
+	// Merge each empty coord into the most similar kept coord
+	for _, ec := range empty {
+		bestIdx := 0
+		bestSim := -1.0
+		for i, kc := range keep {
+			sim := cosineServiceWeights(ec.ServiceWeights, kc.ServiceWeights)
+			if sim > bestSim {
+				bestSim = sim
+				bestIdx = i
+			}
+		}
+		// Transfer mass budget: weighted average favoring the absorbing coord
+		target := &keep[bestIdx]
+		target.Mass = round4((target.Mass*0.8 + ec.Mass*0.2))
+		target.Mass = clamp(target.Mass, 0.5, 3.0)
+
+		// Move any scored features (there shouldn't be any, but be safe)
+		if ecf := coordFeatures[ec.Name]; ecf != nil && len(ecf.Scored) > 0 {
+			tcf := coordFeatures[target.Name]
+			if tcf != nil {
+				tcf.Scored = append(tcf.Scored, ecf.Scored...)
+			}
+		}
+		delete(coordFeatures, ec.Name)
+	}
+
+	return keep
+}
+
+func cosineServiceWeights(a, b []float64) float64 {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	if n == 0 {
+		return 0
+	}
+	dot := 0.0
+	normA := 0.0
+	normB := 0.0
+	for i := 0; i < n; i++ {
+		dot += a[i] * b[i]
+		normA += a[i] * a[i]
+		normB += b[i] * b[i]
+	}
+	denom := math.Sqrt(normA) * math.Sqrt(normB)
+	if denom == 0 {
+		return 0
+	}
+	return dot / denom
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -243,6 +244,100 @@ func BuildWeightedTensor(triples *TripleSet) *Tensor3 {
 				data[idx] = conf
 			}
 		}
+	}
+
+	return &Tensor3{
+		Data:     data,
+		DimS:     dimS,
+		DimA:     dimA,
+		DimO:     dimO,
+		Services: triples.Services,
+		Actions:  triples.Actions,
+		Objects:  triples.Objects,
+	}
+}
+
+// EnrichmentConfig controls the opt-in enrichment pipeline.
+// When Enabled is false (the default), existing behavior is unchanged.
+type EnrichmentConfig struct {
+	Enabled          bool    // master switch (default false)
+	TFIDFAlpha       float64 // TF-IDF modulation strength (default 0.3)
+	VerbMinSim       float64 // soft verb similarity threshold (default 0.6)
+	ObjectMinSim     float64 // soft object similarity threshold (default 0.5)
+	AggregationDecay float64 // sum decay factor for dedup (default 0.7)
+}
+
+// DefaultEnrichmentConfig returns the default enrichment configuration.
+func DefaultEnrichmentConfig() EnrichmentConfig {
+	return EnrichmentConfig{
+		Enabled:          false,
+		TFIDFAlpha:       0.3,
+		VerbMinSim:       0.6,
+		ObjectMinSim:     0.5,
+		AggregationDecay: 0.7,
+	}
+}
+
+// BuildEnrichedTensor constructs a 3-mode tensor using TF-IDF modulated confidences
+// and sum-with-decay aggregation instead of max.
+// T[s,a,o] = sum_i(conf_i * decay^i) — three triples hitting the same cell produce
+// a higher value than one triple, with diminishing returns.
+func BuildEnrichedTensor(triples *TripleSet, cfg EnrichmentConfig) *Tensor3 {
+	sIdx := indexMap(triples.Services)
+	aIdx := indexMap(triples.Actions)
+	oIdx := indexMap(triples.Objects)
+
+	dimS := len(triples.Services)
+	dimA := len(triples.Actions)
+	dimO := len(triples.Objects)
+
+	decay := cfg.AggregationDecay
+	if decay <= 0 || decay >= 1 {
+		decay = 0.7
+	}
+
+	// Collect all (cell → confidences) for sum-with-decay aggregation
+	type cellIdx = int
+	cellHits := make(map[cellIdx][]float64)
+
+	for _, t := range triples.Triples {
+		si, sok := sIdx[t.Service]
+		ai, aok := aIdx[t.Action]
+		if !sok || !aok {
+			continue
+		}
+
+		conf := t.Confidence
+		if conf <= 0 {
+			conf = 1.0
+		}
+
+		if oi, ok := oIdx[t.Input]; ok {
+			idx := si*dimA*dimO + ai*dimO + oi
+			cellHits[idx] = append(cellHits[idx], conf)
+		}
+		if oi, ok := oIdx[t.Output]; ok {
+			idx := si*dimA*dimO + ai*dimO + oi
+			cellHits[idx] = append(cellHits[idx], conf)
+		}
+	}
+
+	// Aggregate: sort descending, then sum_i(conf_i * decay^i)
+	data := make([]float64, dimS*dimA*dimO)
+	for idx, confs := range cellHits {
+		// Sort descending
+		for i := 0; i < len(confs); i++ {
+			for j := i + 1; j < len(confs); j++ {
+				if confs[j] > confs[i] {
+					confs[i], confs[j] = confs[j], confs[i]
+				}
+			}
+		}
+		sum := 0.0
+		for i, c := range confs {
+			sum += c * math.Pow(decay, float64(i))
+		}
+		data[idx] = sum
 	}
 
 	return &Tensor3{

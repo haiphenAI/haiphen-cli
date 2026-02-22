@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"math"
 	"sort"
 	"strings"
 )
@@ -121,6 +122,107 @@ func CompressTriples(ts *TripleSet) *TripleSet {
 	for _, t := range best {
 		triples = append(triples, t)
 	}
+	sort.Slice(triples, func(i, j int) bool {
+		a, b := triples[i], triples[j]
+		if a.Service != b.Service {
+			return a.Service < b.Service
+		}
+		if a.Action != b.Action {
+			return a.Action < b.Action
+		}
+		if a.Input != b.Input {
+			return a.Input < b.Input
+		}
+		return a.Output < b.Output
+	})
+
+	result := &TripleSet{Triples: triples}
+	result.computeDimensions()
+	return result
+}
+
+// CompressTriplesSoft uses embedding-based similarity for soft verb/object canonicalization.
+// Unlike CompressTriples which uses hard lookup maps, this version:
+//   - Maps verbs via VerbEmbedding.BestCanon() — similarity modulates confidence
+//   - Maps objects via ObjectSimilarity.BestCluster() — similarity modulates confidence
+//   - Deduplicates via sum-with-decay instead of max (captures multiplicity)
+//
+// The input TripleSet is not mutated.
+func CompressTriplesSoft(ts *TripleSet, verbs VerbEmbedding, objects ObjectSimilarity) *TripleSet {
+	type cellKey struct {
+		Service string
+		Action  string
+		Input   string
+		Output  string
+	}
+
+	// Collect all triples per cell (no dedup yet — need ordering for decay)
+	cellTriples := make(map[cellKey][]Triple)
+
+	for _, t := range ts.Triples {
+		action := t.Action
+		conf := t.Confidence
+		if conf <= 0 {
+			conf = 1.0
+		}
+
+		// Soft verb canonicalization
+		if canon, sim := verbs.BestCanon(action, 0.4); canon != "" {
+			action = canon
+			conf *= sim // Similarity modulates confidence
+		}
+
+		// Soft object clustering
+		inputObj := t.Input
+		if cluster, sim := objects.BestCluster(t.Input, 0.4); cluster != "" {
+			inputObj = cluster
+			conf *= sim
+		}
+		outputObj := t.Output
+		if cluster, sim := objects.BestCluster(t.Output, 0.4); cluster != "" {
+			outputObj = cluster
+			conf *= sim
+		}
+
+		compressed := Triple{
+			Input:      inputObj,
+			Action:     action,
+			Output:     outputObj,
+			Service:    t.Service,
+			Evidence:   t.Evidence,
+			Confidence: conf,
+		}
+
+		key := cellKey{
+			Service: compressed.Service,
+			Action:  compressed.Action,
+			Input:   compressed.Input,
+			Output:  compressed.Output,
+		}
+		cellTriples[key] = append(cellTriples[key], compressed)
+	}
+
+	// Aggregate: sum with decay factor (captures multiplicity with diminishing returns)
+	// T[cell] = sum_i(conf_i * decay^i) where triples are sorted by descending confidence
+	const decay = 0.7
+
+	var triples []Triple
+	for _, group := range cellTriples {
+		// Sort by descending confidence so highest-confidence triple is first
+		sort.Slice(group, func(i, j int) bool {
+			return group[i].Confidence > group[j].Confidence
+		})
+
+		aggregated := group[0] // Take the best triple's metadata
+		sumConf := 0.0
+		for i, t := range group {
+			sumConf += t.Confidence * math.Pow(decay, float64(i))
+		}
+		aggregated.Confidence = sumConf
+		triples = append(triples, aggregated)
+	}
+
+	// Sort for determinism
 	sort.Slice(triples, func(i, j int) bool {
 		a, b := triples[i], triples[j]
 		if a.Service != b.Service {

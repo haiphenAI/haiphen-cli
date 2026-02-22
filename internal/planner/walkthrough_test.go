@@ -107,7 +107,7 @@ correlate entity profiles into causal dag
 	// ---- STEP 6: Build ProblemSpec ----
 	config := DefaultPlanConfig()
 	config.Name = "walkthrough"
-	result := BuildProblemSpec(dag, scores, nil, triples, config)
+	result := BuildProblemSpec(dag, scores, nil, triples, config, nil)
 
 	specJSON, _ := json.MarshalIndent(result.ProblemSpec, "", "  ")
 	fmt.Println("=== STEP 6: ProblemSpec (final output) ===")

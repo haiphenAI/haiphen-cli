@@ -1,0 +1,262 @@
+package planner
+
+import (
+	"strings"
+)
+
+// StructuredExtractionConfig controls the structured extraction bypass.
+type StructuredExtractionConfig struct {
+	Enabled           bool    // master switch (default: false)
+	CLIConfidence     float64 // confidence for CLI snippet triples (default: 0.95)
+	APIConfidence     float64 // confidence for API endpoint triples (default: 0.95)
+	WebhookConfidence float64 // confidence for webhook event triples (default: 0.90)
+	FeatureConfidence float64 // confidence for feature string triples (default: 0.85)
+	UseCaseConfidence float64 // confidence for use case triples (default: 0.90)
+	DeployConfidence  float64 // confidence for deploy command triples (default: 0.95)
+	MaxVerbsPerUC     int     // max verbs extracted per use case (default: 3)
+}
+
+// DefaultStructuredExtractionConfig returns sensible defaults.
+func DefaultStructuredExtractionConfig() StructuredExtractionConfig {
+	return StructuredExtractionConfig{
+		Enabled:           false,
+		CLIConfidence:     0.95,
+		APIConfidence:     0.95,
+		WebhookConfidence: 0.90,
+		FeatureConfidence: 0.85,
+		UseCaseConfidence: 0.90,
+		DeployConfidence:  0.95,
+		MaxVerbsPerUC:     3,
+	}
+}
+
+// structuredTag is the evidence prefix for structured extraction triples.
+const structuredTag = "[STRUCT:"
+
+// ExtractStructuredTriples generates triples from structured mission.js fields
+// (CLI snippets, API endpoints, webhooks, features, deploy commands, use cases).
+// Returns nil TripleSet if cfg.Enabled is false.
+func ExtractStructuredTriples(
+	services []MissionService, lens string, cfg StructuredExtractionConfig,
+) (*TripleSet, map[string]*UseCaseMeta) {
+	if !cfg.Enabled {
+		return nil, nil
+	}
+
+	ts := &TripleSet{}
+	metadata := make(map[string]*UseCaseMeta)
+
+	for _, svc := range services {
+		svcKey := svc.Key
+
+		// Select lens-specific data
+		var install MissionInstallPersona
+		var integration MissionIntegration
+		var lensData MissionLens
+		var usecases []MissionUseCase
+
+		switch lens {
+		case "finance":
+			install = svc.Installation.Finance
+			integration = svc.Integration.Finance
+			lensData = svc.Finance
+			usecases = svc.UseCases.Finance
+		default:
+			install = svc.Installation.Tech
+			integration = svc.Integration.Tech
+			lensData = svc.Tech
+			usecases = svc.UseCases.Tech
+		}
+
+		// CLI snippets → typed triples
+		if install.Local.Snippet != "" {
+			for _, line := range splitSnippetLines(install.Local.Snippet) {
+				verb, _ := parseCLISnippet(line)
+				if verb == "" {
+					verb = "run"
+				}
+				ts.Triples = append(ts.Triples, Triple{
+					Service:    svcKey,
+					Action:     verb,
+					Output:     norm(line),
+					Evidence:   structuredTag + "cli] " + line,
+					Confidence: cfg.CLIConfidence,
+				})
+			}
+		}
+
+		// Cloud deploy commands → deploy triples
+		if install.Cloud.Snippet != "" {
+			for _, line := range splitSnippetLines(install.Cloud.Snippet) {
+				ts.Triples = append(ts.Triples, Triple{
+					Service:    svcKey,
+					Action:     "deploy",
+					Output:     norm(line),
+					Evidence:   structuredTag + "deploy] " + line,
+					Confidence: cfg.DeployConfidence,
+				})
+			}
+		}
+
+		// API endpoint → typed triple
+		if integration.API != "" {
+			verb, ident := parseAPISnippet(integration.API)
+			if verb == "" {
+				verb = "call"
+			}
+			output := ident
+			if output == "" {
+				output = norm(integration.API)
+			}
+			ts.Triples = append(ts.Triples, Triple{
+				Service:    svcKey,
+				Action:     verb,
+				Output:     norm(output),
+				Evidence:   structuredTag + "api] " + integration.API,
+				Confidence: cfg.APIConfidence,
+			})
+		}
+
+		// Webhooks → emit triples
+		for _, ev := range integration.WebhookEvents {
+			ts.Triples = append(ts.Triples, Triple{
+				Service:    svcKey,
+				Action:     "emit",
+				Output:     norm(ev),
+				Evidence:   structuredTag + "webhook] " + ev,
+				Confidence: cfg.WebhookConfidence,
+			})
+		}
+
+		// Features → triples with inferred verb
+		for _, f := range install.Local.Features {
+			verb := inferAction(f)
+			ts.Triples = append(ts.Triples, Triple{
+				Service:    svcKey,
+				Action:     verb,
+				Output:     norm(f),
+				Evidence:   structuredTag + "feature] " + f,
+				Confidence: cfg.FeatureConfidence,
+			})
+		}
+		for _, f := range install.Cloud.Features {
+			verb := inferAction(f)
+			ts.Triples = append(ts.Triples, Triple{
+				Service:    svcKey,
+				Action:     verb,
+				Output:     norm(f),
+				Evidence:   structuredTag + "feature] " + f,
+				Confidence: cfg.FeatureConfidence,
+			})
+		}
+
+		// Lens steps → triples
+		for _, step := range lensData.Steps {
+			verb := strings.ToLower(firstWord(step.Title))
+			if verb == "" {
+				verb = "implement"
+			}
+			ts.Triples = append(ts.Triples, Triple{
+				Service:    svcKey,
+				Action:     verb,
+				Output:     norm(step.Title),
+				Evidence:   structuredTag + "step] " + step.Title,
+				Confidence: cfg.FeatureConfidence,
+			})
+		}
+
+		// Use cases → multi-verb triples
+		for _, uc := range usecases {
+			verbs := extractAllVerbs(uc.Solution)
+			if len(verbs) == 0 {
+				verbs = []string{"implement"}
+			}
+			if cfg.MaxVerbsPerUC > 0 && len(verbs) > cfg.MaxVerbsPerUC {
+				verbs = verbs[:cfg.MaxVerbsPerUC]
+			}
+
+			ucOutput := norm(uc.Title)
+			for _, verb := range verbs {
+				t := Triple{
+					Service:    svcKey,
+					Action:     verb,
+					Output:     ucOutput,
+					Evidence:   useCaseTag + uc.Title + "] " + uc.Solution,
+					Confidence: cfg.UseCaseConfidence,
+				}
+				ts.Triples = append(ts.Triples, t)
+
+				// Build metadata sidecar
+				key := enrichedMetadataKey(t, uc.Title)
+				if _, exists := metadata[key]; !exists {
+					metadata[key] = &UseCaseMeta{
+						Service:       svcKey,
+						Title:         uc.Title,
+						Problem:       uc.Problem,
+						Solution:      uc.Solution,
+						CLISnippet:    install.Local.Snippet,
+						APISnippet:    integration.API,
+						WebhookEvents: integration.WebhookEvents,
+					}
+				}
+			}
+		}
+	}
+
+	ts.computeDimensions()
+	return ts, metadata
+}
+
+// extractAllVerbs returns ALL matching verbs from text, not just the first.
+// Uses the same verb list as inferAction but returns all matches.
+func extractAllVerbs(text string) []string {
+	lower := strings.ToLower(text)
+	var verbs []string
+	seen := make(map[string]bool)
+
+	for _, verb := range []string{
+		"scan", "detect", "analyze", "monitor", "trace", "compute",
+		"score", "classify", "evaluate", "generate", "deliver",
+		"build", "deploy", "integrate", "validate", "extract",
+	} {
+		if strings.Contains(lower, verb) && !seen[verb] {
+			verbs = append(verbs, verb)
+			seen[verb] = true
+		}
+	}
+	return verbs
+}
+
+// MergeTripleSets merges two TripleSets. For duplicate (Service, Action, Output)
+// triples, keeps the one with higher confidence. Returns a new TripleSet.
+func MergeTripleSets(a, b *TripleSet) *TripleSet {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+
+	type tripleKey struct{ svc, act, out string }
+	best := make(map[tripleKey]Triple)
+
+	for _, t := range a.Triples {
+		k := tripleKey{t.Service, t.Action, t.Output}
+		if existing, ok := best[k]; !ok || t.Confidence > existing.Confidence {
+			best[k] = t
+		}
+	}
+	for _, t := range b.Triples {
+		k := tripleKey{t.Service, t.Action, t.Output}
+		if existing, ok := best[k]; !ok || t.Confidence > existing.Confidence {
+			best[k] = t
+		}
+	}
+
+	merged := &TripleSet{}
+	for _, t := range best {
+		merged.Triples = append(merged.Triples, t)
+	}
+	merged.computeDimensions()
+	return merged
+}

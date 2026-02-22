@@ -6,13 +6,24 @@ import (
 	"strings"
 )
 
+// SourceTriple is a simplified triple carried through the pipeline for report generation.
+type SourceTriple struct {
+	Service      string  `json:"service"`
+	Action       string  `json:"action"`
+	Input        string  `json:"input,omitempty"`
+	Output       string  `json:"output,omitempty"`
+	Weight       float64 `json:"weight"`                    // loading strength onto this coordinate
+	UseCaseTitle string  `json:"usecase_title,omitempty"`   // from mission ingestion
+}
+
 // DiscoveredCoordinate is a coordinate derived from Tucker latent action modes.
 type DiscoveredCoordinate struct {
-	CoordinateSpec                    // embeds Name, Mass, Damping, etc.
-	LatentIndex    int       `json:"latent_index"`
-	ActionLoadings []float64 `json:"action_loadings"`
-	ServiceWeights []float64 `json:"service_weights"`
-	ObjectWeights  []float64 `json:"object_weights"`
+	CoordinateSpec                        // embeds Name, Mass, Damping, etc.
+	LatentIndex    int            `json:"latent_index"`
+	ActionLoadings []float64      `json:"action_loadings"`
+	ServiceWeights []float64      `json:"service_weights"`
+	ObjectWeights  []float64      `json:"object_weights"`
+	SourceTriples  []SourceTriple `json:"source_triples,omitempty"`
 }
 
 // DiscoverCoordinates creates one coordinate per latent action mode from Tucker
@@ -61,11 +72,19 @@ func DiscoverCoordinates(tucker *TuckerResult, triples *TripleSet, config PlanCo
 		if j < len(svA) {
 			svJ = svA[j]
 		}
-		mass := 1.0 + 2.0*svJ/svA0
+		massMult := config.MassSVMultiplier
+		if massMult == 0 {
+			massMult = 2.0
+		}
+		mass := 1.0 + massMult*svJ/svA0
 		mass = clamp(mass, 0.5, 3.0)
 
 		// Damping: service spread — more services loading → more cross-cutting friction
-		damping := 2.0 + 3.0*entropyFromWeights(serviceWeights)
+		dampMult := config.DampingEntropyMultiplier
+		if dampMult == 0 {
+			dampMult = 3.0
+		}
+		damping := 2.0 + dampMult*entropyFromWeights(serviceWeights)
 		damping = clamp(damping, 1.0, 5.0)
 
 		// Tags: top 3 raw actions by loading
@@ -94,7 +113,71 @@ func DiscoverCoordinates(tucker *TuckerResult, triples *TripleSet, config PlanCo
 		discovered = append(discovered, coord)
 	}
 
+	// Assign source triples to coordinates based on combined service+action loading
+	assignSourceTriples(discovered, triples, tucker)
+
 	return discovered
+}
+
+// assignSourceTriples maps each original triple to the coordinate where it loads
+// most heavily. The weight is the product of service weight and action loading
+// for that coordinate, capturing both which service the triple belongs to and
+// how strongly the triple's action aligns with the latent mode.
+func assignSourceTriples(discovered []DiscoveredCoordinate, triples *TripleSet, tucker *TuckerResult) {
+	if len(discovered) == 0 || triples == nil || len(triples.Triples) == 0 {
+		return
+	}
+
+	svcIdx := indexMap(triples.Services)
+	actIdx := indexMap(triples.Actions)
+
+	for _, t := range triples.Triples {
+		bestCoord := -1
+		bestWeight := 0.0
+
+		si, hasSvc := svcIdx[t.Service]
+		ai, hasAct := actIdx[t.Action]
+
+		for ci, dc := range discovered {
+			w := 0.0
+			// Service loading for this coordinate
+			if hasSvc && si < len(dc.ServiceWeights) {
+				w += dc.ServiceWeights[si]
+			}
+			// Action loading for this coordinate
+			if hasAct && ai < len(dc.ActionLoadings) {
+				w += math.Abs(dc.ActionLoadings[ai])
+			}
+			if w > bestWeight {
+				bestWeight = w
+				bestCoord = ci
+			}
+		}
+
+		if bestCoord >= 0 {
+			st := SourceTriple{
+				Service: t.Service,
+				Action:  t.Action,
+				Input:   t.Input,
+				Output:  t.Output,
+				Weight:  round4(bestWeight),
+			}
+			// Propagate use case title from Evidence tag [UC:Title]
+			if strings.HasPrefix(t.Evidence, useCaseTag) {
+				if end := strings.Index(t.Evidence, "] "); end > 0 {
+					st.UseCaseTitle = t.Evidence[len(useCaseTag):end]
+				}
+			}
+			discovered[bestCoord].SourceTriples = append(discovered[bestCoord].SourceTriples, st)
+		}
+	}
+
+	// Sort source triples within each coordinate by weight descending
+	for i := range discovered {
+		sort.Slice(discovered[i].SourceTriples, func(a, b int) bool {
+			return discovered[i].SourceTriples[a].Weight > discovered[i].SourceTriples[b].Weight
+		})
+	}
 }
 
 // marginalizeG computes per-service-mode and per-object-mode weights for a fixed
