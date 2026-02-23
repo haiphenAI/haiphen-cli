@@ -35,9 +35,17 @@ func TestBestCanon_LowSimilarity(t *testing.T) {
 func TestBestCanon_BackwardCompatible(t *testing.T) {
 	emb := NewPrecomputedVerbEmbeddings()
 
-	// All 17 verbCanon entries must map to their original canonical form
+	// All verbCanon entries that have embedding vectors must map to their canonical form.
+	// Verbs without embeddings are handled by the hard-map fallback in CompressTriplesSoft.
 	for verb, expectedCanon := range verbCanon {
 		canon, sim := emb.BestCanon(verb, 0.0)
+		if canon == "" {
+			// No embedding vector — verify hard-map fallback works instead
+			if got := canonicalAction(verb); got != expectedCanon {
+				t.Errorf("canonicalAction(%q) = %q, want %q (hard-map fallback)", verb, got, expectedCanon)
+			}
+			continue
+		}
 		if canon != expectedCanon {
 			t.Errorf("BestCanon(%q) = %q (sim=%.3f), want %q (backward compat)", verb, canon, sim, expectedCanon)
 		}

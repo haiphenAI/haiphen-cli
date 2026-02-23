@@ -21,13 +21,14 @@ type CongruenceConfig struct {
 	MinImprovement float64 // stagnation detector (default: 0.01)
 
 	// Per-metric targets — score must reach these for convergence
-	ScoreVarianceTarget          float64 // default: 0.05
-	CoordinateCoverageTarget     float64 // default: 1.0
-	DependencyCompletenessTarget float64 // default: 0.90
-	MVPPathDiversityTarget       float64 // default: 0.30
+	ScoreVarianceTarget          float64 // default: 0.15
+	CoordinateCoverageTarget     float64 // default: 0.85
+	DependencyCompletenessTarget float64 // default: 0.70
+	MVPPathDiversityTarget       float64 // default: 0.50
 	PhaseDifferentiationTarget   float64 // default: 0.01
 	ItemSpecificityTarget        float64 // default: 0.50
-	TensorPopulationTarget       float64 // default: 1.0
+	TensorPopulationTarget       float64 // default: 0.03
+	ReconstructionErrorTarget    float64 // default: 0.30 (lower = better, target is max acceptable)
 }
 
 // DefaultCongruenceConfig returns sensible defaults.
@@ -36,13 +37,14 @@ func DefaultCongruenceConfig() CongruenceConfig {
 		MaxIterations:                5,
 		CorrectionRate:               0.30,
 		MinImprovement:               0.01,
-		ScoreVarianceTarget:          0.05,
-		CoordinateCoverageTarget:     1.0,
-		DependencyCompletenessTarget: 0.90,
-		MVPPathDiversityTarget:       0.30,
-		PhaseDifferentiationTarget:   0.01,
+		ScoreVarianceTarget:          0.15,  // CV of 15% — meaningful score differentiation
+		CoordinateCoverageTarget:     0.85,  // entropy-based evenness, not binary presence
+		DependencyCompletenessTarget: 0.70,  // 70% of declared deps should resolve
+		MVPPathDiversityTarget:       0.50,  // combined cross+within coord Jaccard distance
+		PhaseDifferentiationTarget:   0.01,  // phase delta variance (when phases present)
 		ItemSpecificityTarget:        0.50,
-		TensorPopulationTarget:       1.0,
+		TensorPopulationTarget:       0.03,  // 3% tensor density threshold
+		ReconstructionErrorTarget:    0.30,  // 30% max Frobenius relative error
 	}
 }
 
@@ -78,13 +80,14 @@ type CongruenceReport struct {
 
 // Metric weights (sum to 1.0)
 const (
-	wScoreVariance    = 0.20
-	wCoordCoverage    = 0.15
-	wDepCompleteness  = 0.15
-	wMVPDiversity     = 0.10
-	wPhaseDiff        = 0.10
-	wItemSpecificity  = 0.20
-	wTensorPopulation = 0.10
+	wScoreVariance      = 0.20
+	wCoordCoverage      = 0.15
+	wDepCompleteness    = 0.15
+	wMVPDiversity       = 0.10
+	wPhaseDiff          = 0.10
+	wItemSpecificity    = 0.20
+	wTensorPopulation   = 0.05
+	wReconstructionErr  = 0.05
 )
 
 // EvaluateCongruence scores a RequirementsDoc against the 7 metrics.
@@ -108,6 +111,7 @@ func EvaluateCongruence(
 		metricPhaseDifferentiation(doc, cc),
 		metricItemSpecificity(doc, config, cc),
 		metricTensorPopulation(doc, cc),
+		metricReconstructionError(doc, cc),
 	}
 
 	// Weighted overall
@@ -152,6 +156,24 @@ func ApplyCongruenceCorrections(config *PlanConfig, schema *AggregationSchema, c
 	for _, c := range sorted {
 		switch c.Parameter {
 		// P0: binary flips
+		case "basis_discovery.enabled":
+			if c.Suggested == 1.0 {
+				config.BasisDiscovery = DefaultBasisDiscoveryConfig()
+				config.BasisDiscovery.Enabled = true
+				// Basis discovery requires enrichment + structured
+				if !config.Enrichment.Enabled {
+					config.Enrichment = DefaultEnrichmentConfig()
+					config.Enrichment.Enabled = true
+				}
+				if !config.StructuredExtraction.Enabled {
+					config.StructuredExtraction = DefaultStructuredExtractionConfig()
+					config.StructuredExtraction.Enabled = true
+				}
+			}
+		case "basis_discovery.use_tfidf_objects":
+			if c.Suggested == 1.0 {
+				config.BasisDiscovery.UseTFIDFObjects = true
+			}
 		case "enrichment.enabled":
 			if c.Suggested == 1.0 {
 				config.Enrichment.Enabled = true
@@ -274,24 +296,32 @@ func metricScoreVariance(doc *RequirementsDoc, coordFeatures map[string]*Coordin
 		return m
 	}
 
-	// Compute mean variance of scores across coordinates
-	variances := make([]float64, 0, len(doc.Coordinates))
+	// Compute coefficient of variation (CV = stddev/mean) per coordinate.
+	// CV measures relative spread — a set of scores {0.77, 0.77, 0.78, 1.22}
+	// has CV ~0.25, while truly differentiated scores would have higher CV.
+	cvs := make([]float64, 0, len(doc.Coordinates))
 	for _, cr := range doc.Coordinates {
 		if len(cr.Items) < 2 {
-			variances = append(variances, 0)
+			cvs = append(cvs, 0)
 			continue
 		}
 		scores := make([]float64, len(cr.Items))
 		for i, item := range cr.Items {
 			scores[i] = item.Score
 		}
-		variances = append(variances, variance(scores))
+		avg := mean(scores)
+		if avg > 0 {
+			cvs = append(cvs, math.Sqrt(variance(scores))/avg)
+		} else {
+			cvs = append(cvs, 0)
+		}
 	}
 
-	avgVar := mean(variances)
-	// Normalize: map avgVar to [0,1] — 0.05 variance is considered "good"
-	m.Score = clamp(avgVar/target, 0.0, 1.0)
-	m.Gap = math.Max(0, target-avgVar)
+	avgCV := mean(cvs)
+	// Target is the minimum CV considered meaningful differentiation.
+	// E.g., 0.15 means stddev should be ~15% of mean.
+	m.Score = round4(clamp(avgCV/target, 0.0, 1.0))
+	m.Gap = math.Max(0, target-avgCV)
 
 	if m.Score < 1.0 {
 		if !config.Enrichment.Enabled {
@@ -325,22 +355,60 @@ func metricCoordinateCoverage(doc *RequirementsDoc, config PlanConfig, schema Ag
 		Weight: wCoordCoverage,
 	}
 
-	if len(doc.Coordinates) == 0 {
+	n := len(doc.Coordinates)
+	if n == 0 {
 		m.Gap = target
 		return m
 	}
 
-	// Coverage = fraction of coordinates with at least 1 item
-	covered := 0
-	for _, cr := range doc.Coordinates {
-		if len(cr.Items) > 0 {
-			covered++
+	// Measure evenness of item distribution using normalized entropy.
+	// Perfectly even distribution → 1.0; all items in one coordinate → 0.0.
+	counts := make([]float64, n)
+	total := 0.0
+	emptyCount := 0
+	for i, cr := range doc.Coordinates {
+		counts[i] = float64(len(cr.Items))
+		total += counts[i]
+		if len(cr.Items) == 0 {
+			emptyCount++
 		}
 	}
-	m.Score = float64(covered) / float64(len(doc.Coordinates))
-	m.Gap = math.Max(0, target-m.Score)
 
-	if m.Score < 1.0 {
+	if total == 0 || n == 1 {
+		m.Score = 0.0
+		m.Gap = target
+	} else {
+		// Shannon entropy normalized to [0,1]
+		entropy := 0.0
+		for _, c := range counts {
+			if c > 0 {
+				p := c / total
+				entropy -= p * math.Log2(p)
+			}
+		}
+		maxEntropy := math.Log2(float64(n))
+		if maxEntropy > 0 {
+			m.Score = round4(entropy / maxEntropy)
+		}
+		// Penalize empty coordinates
+		if emptyCount > 0 {
+			m.Score *= float64(n-emptyCount) / float64(n)
+		}
+		m.Score = clamp(m.Score, 0.0, 1.0)
+		m.Gap = math.Max(0, target-m.Score)
+	}
+
+	if m.Score < target {
+		if !config.BasisDiscovery.Enabled {
+			m.Corrections = append(m.Corrections, ParameterCorrection{
+				Parameter: "basis_discovery.enabled",
+				Stage:     "extraction",
+				Current:   0,
+				Suggested: 1.0,
+				Rationale: "Data-driven verb/object basis discovery expands action dimensions → better coordinate coverage",
+				Priority:  0,
+			})
+		}
 		if !config.MergeEmptyCoords {
 			m.Corrections = append(m.Corrections, ParameterCorrection{
 				Parameter: "merge_empty_coords",
@@ -373,13 +441,16 @@ func metricDependencyCompleteness(doc *RequirementsDoc, cc CongruenceConfig) Con
 		Weight: wDepCompleteness,
 	}
 
-	// Build index of all item IDs across all coordinates
+	// Build index of all item IDs AND titles across all coordinates.
+	// DependsOn uses feature identifiers (titles), not synthetic IDs.
 	allIDs := make(map[string]bool)
+	allTitles := make(map[string]bool)
 	totalDeps := 0
 	resolvedDeps := 0
 	for _, cr := range doc.Coordinates {
 		for _, item := range cr.Items {
 			allIDs[item.ID] = true
+			allTitles[item.Title] = true
 		}
 	}
 
@@ -387,7 +458,7 @@ func metricDependencyCompleteness(doc *RequirementsDoc, cc CongruenceConfig) Con
 		for _, item := range cr.Items {
 			for _, dep := range item.DependsOn {
 				totalDeps++
-				if allIDs[dep] {
+				if allIDs[dep] || allTitles[dep] {
 					resolvedDeps++
 				}
 			}
@@ -395,11 +466,14 @@ func metricDependencyCompleteness(doc *RequirementsDoc, cc CongruenceConfig) Con
 	}
 
 	if totalDeps == 0 {
-		m.Score = 1.0
+		// No dependencies declared at all — this is a gap, not a pass.
+		// Items without deps suggest graph is too sparse.
+		m.Score = 0.0
+		m.Gap = target
 	} else {
 		m.Score = float64(resolvedDeps) / float64(totalDeps)
+		m.Gap = math.Max(0, target-m.Score)
 	}
-	m.Gap = math.Max(0, target-m.Score)
 
 	if m.Score < target {
 		m.Corrections = append(m.Corrections, ParameterCorrection{
@@ -431,39 +505,91 @@ func metricMVPPathDiversity(doc *RequirementsDoc, cc CongruenceConfig) Congruenc
 		Weight: wMVPDiversity,
 	}
 
-	// Collect all MVP paths
-	var paths [][]string
+	// Collect all MVP paths, grouped by coordinate
+	var allPaths [][]string
+	coordPaths := make(map[string][][]string)
 	for _, cr := range doc.Coordinates {
 		for _, item := range cr.Items {
 			if len(item.MVPPath) > 0 {
-				paths = append(paths, item.MVPPath)
+				allPaths = append(allPaths, item.MVPPath)
+				coordPaths[cr.Name] = append(coordPaths[cr.Name], item.MVPPath)
 			}
 		}
 	}
 
-	if len(paths) < 2 {
-		m.Score = 1.0 // Not enough paths to compare — vacuously diverse
+	totalItems := 0
+	for _, cr := range doc.Coordinates {
+		totalItems += len(cr.Items)
+	}
+
+	if len(allPaths) < 2 {
+		// Few or no MVP paths = graph too sparse for build sequences.
+		// Score proportional to how many items have paths at all.
+		if totalItems > 0 {
+			m.Score = round4(float64(len(allPaths)) / float64(totalItems))
+		}
+		m.Gap = math.Max(0, target-m.Score)
+		if m.Score < target {
+			m.Corrections = append(m.Corrections, ParameterCorrection{
+				Parameter: "graph.requires_cap",
+				Stage:     "graph",
+				Current:   3,
+				Suggested: 7,
+				Rationale: "More requires edges needed to create MVP build paths",
+				Priority:  1,
+			})
+		}
 		return m
 	}
 
-	// Average pairwise Jaccard distance
-	totalDist := 0.0
-	pairs := 0
-	for i := 0; i < len(paths); i++ {
-		for j := i + 1; j < len(paths); j++ {
-			totalDist += jaccardDistance(paths[i], paths[j])
-			pairs++
+	// Measure two dimensions of diversity:
+	// 1. Cross-coordinate: average Jaccard distance between paths from different coords
+	// 2. Within-coordinate: paths within the same coord should share primitives but differ in products
+	crossDist := 0.0
+	crossPairs := 0
+	withinDist := 0.0
+	withinPairs := 0
+
+	coordNames := make([]string, 0, len(coordPaths))
+	for name := range coordPaths {
+		coordNames = append(coordNames, name)
+	}
+	sort.Strings(coordNames)
+
+	for i, nameA := range coordNames {
+		pathsA := coordPaths[nameA]
+		// Cross-coordinate pairs
+		for _, nameB := range coordNames[i+1:] {
+			pathsB := coordPaths[nameB]
+			for _, pa := range pathsA {
+				for _, pb := range pathsB {
+					crossDist += jaccardDistance(pa, pb)
+					crossPairs++
+				}
+			}
+		}
+		// Within-coordinate pairs
+		for j := 0; j < len(pathsA); j++ {
+			for k := j + 1; k < len(pathsA); k++ {
+				withinDist += jaccardDistance(pathsA[j], pathsA[k])
+				withinPairs++
+			}
 		}
 	}
 
-	if pairs == 0 {
-		m.Score = 1.0
-		return m
+	// Combine: cross-coord diversity (weight 0.7) + within-coord diversity (weight 0.3)
+	crossAvg := 0.0
+	if crossPairs > 0 {
+		crossAvg = crossDist / float64(crossPairs)
+	}
+	withinAvg := 0.0
+	if withinPairs > 0 {
+		withinAvg = withinDist / float64(withinPairs)
 	}
 
-	avgDist := totalDist / float64(pairs)
-	m.Score = clamp(avgDist/target, 0.0, 1.0)
-	m.Gap = math.Max(0, target-avgDist)
+	combined := crossAvg*0.7 + withinAvg*0.3
+	m.Score = round4(clamp(combined/target, 0.0, 1.0))
+	m.Gap = math.Max(0, target-combined)
 
 	if m.Score < 1.0 {
 		m.Corrections = append(m.Corrections, ParameterCorrection{
@@ -496,7 +622,20 @@ func metricPhaseDifferentiation(doc *RequirementsDoc, cc CongruenceConfig) Congr
 	}
 
 	if len(doc.Phases) < 2 {
-		m.Score = 1.0 // No phases to differentiate
+		// No phases = no trajectory was provided. This is a real gap,
+		// not a vacuous pass. Without phases we can't verify that
+		// coordinates progress at different rates.
+		m.Score = 0.0
+		m.Gap = target
+
+		m.Corrections = append(m.Corrections, ParameterCorrection{
+			Parameter: "tucker.mass_sv_multiplier",
+			Stage:     "tucker",
+			Current:   2.0,
+			Suggested: 3.5,
+			Rationale: "No solver phases available — run solver to populate trajectory",
+			Priority:  2,
+		})
 		return m
 	}
 
@@ -509,11 +648,13 @@ func metricPhaseDifferentiation(doc *RequirementsDoc, cc CongruenceConfig) Congr
 	}
 
 	if len(coordDeltas) == 0 {
-		m.Score = 1.0
+		m.Score = 0.0
+		m.Gap = target
 		return m
 	}
 
-	// Measure variance of deltas within each coordinate
+	// Measure variance of deltas within each coordinate.
+	// High variance = coordinate progresses unevenly across phases = differentiated.
 	variances := make([]float64, 0, len(coordDeltas))
 	for _, deltas := range coordDeltas {
 		if len(deltas) < 2 {
@@ -523,7 +664,8 @@ func metricPhaseDifferentiation(doc *RequirementsDoc, cc CongruenceConfig) Congr
 	}
 
 	if len(variances) == 0 {
-		m.Score = 1.0
+		m.Score = 0.0
+		m.Gap = target
 		return m
 	}
 
@@ -612,12 +754,68 @@ func metricTensorPopulation(doc *RequirementsDoc, cc CongruenceConfig) Congruenc
 	}
 
 	dims := doc.Metadata.TensorDimensions
-	if dims[0] > 0 && dims[1] > 0 && dims[2] > 0 && doc.Provenance.TensorNonzeros > 0 {
-		m.Score = 1.0
-	} else {
+	totalCells := dims[0] * dims[1] * dims[2]
+	nonzeros := doc.Provenance.TensorNonzeros
+
+	if totalCells == 0 || nonzeros == 0 {
 		m.Score = 0.0
 		m.Gap = target
+		m.Corrections = append(m.Corrections, ParameterCorrection{
+			Parameter: "enrichment.enabled",
+			Stage:     "tensor",
+			Current:   0,
+			Suggested: 1.0,
+			Rationale: "No tensor data — enable enrichment to populate tensor",
+			Priority:  0,
+		})
+		return m
 	}
+
+	// Continuous density: nonzeros / total cells, normalized against target.
+	// Target is the density threshold considered "well-populated" (default ~3%).
+	density := float64(nonzeros) / float64(totalCells)
+	m.Score = round4(clamp(density/target, 0.0, 1.0))
+	m.Gap = math.Max(0, target-density)
+
+	if m.Score < 1.0 {
+		m.Corrections = append(m.Corrections, ParameterCorrection{
+			Parameter: "enrichment.tfidf_alpha",
+			Stage:     "tensor",
+			Current:   0.3,
+			Suggested: 0.5,
+			Rationale: "Higher TF-IDF alpha increases triple confidences → more tensor cells",
+			Priority:  1,
+		})
+	}
+
+	return m
+}
+
+func metricReconstructionError(doc *RequirementsDoc, cc CongruenceConfig) CongruenceMetric {
+	target := cc.ReconstructionErrorTarget
+	m := CongruenceMetric{
+		Name:   "reconstruction_error",
+		Target: target,
+		Weight: wReconstructionErr,
+	}
+
+	// Reconstruction error is stored in provenance if available
+	reconErr := doc.Provenance.ReconstructionError
+
+	if reconErr <= 0 {
+		// No reconstruction error available (no Tucker or no quality metrics)
+		m.Score = 0.0
+		m.Gap = target
+		return m
+	}
+
+	// Lower error is better. Score = 1 - (error/target), clamped to [0,1]
+	if reconErr <= target {
+		m.Score = round4(1.0 - reconErr/target)
+	} else {
+		m.Score = 0.0
+	}
+	m.Gap = math.Max(0, reconErr-target)
 
 	return m
 }
@@ -653,6 +851,11 @@ func isConcreteItem(item RequirementItem) bool {
 
 	// Items with MVP paths are concrete
 	if len(item.MVPPath) > 0 {
+		return true
+	}
+
+	// Items with acceptance criteria are concrete
+	if item.AcceptanceCriteria != "" {
 		return true
 	}
 

@@ -13,6 +13,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/haiphen/haiphen-cli/internal/config"
+	"github.com/haiphen/haiphen-cli/internal/planner"
 	"github.com/haiphen/haiphen-cli/internal/report"
 	"github.com/haiphen/haiphen-cli/internal/store"
 	"github.com/haiphen/haiphen-cli/internal/util"
@@ -46,6 +47,10 @@ func cmdProspect(cfg *config.Config, st store.Store) *cobra.Command {
 		cmdProspectPipeline(cfg, st),
 		cmdProspectTarget(cfg, st),
 		cmdProspectReport(cfg, st),
+		cmdProspectMatch(cfg, st),
+		cmdProspectPlan(cfg, st),
+		cmdProspectFeedback(cfg, st),
+		cmdProspectImplement(cfg, st),
 	)
 	return cmd
 }
@@ -1128,11 +1133,15 @@ func cmdProspectReInvestigate(cfg *config.Config, st store.Store) *cobra.Command
 
 func cmdProspectPipeline(cfg *config.Config, st store.Store) *cobra.Command {
 	var (
-		asJSON     bool
-		maxLeads   int
-		threshold  float64
-		signalType string
-		targetName string
+		asJSON      bool
+		maxLeads    int
+		threshold   float64
+		signalType  string
+		targetName  string
+		usePlanner  bool
+		planSchema  string
+		saveReports bool
+		reportDir   string
 	)
 
 	cmd := &cobra.Command{
@@ -1205,17 +1214,71 @@ func cmdProspectPipeline(cfg *config.Config, st store.Store) *cobra.Command {
 				}
 			}
 
+			// Step 3b (optional): Run planner on investigated leads
+			planned := 0
+			if usePlanner {
+				missionPath := findMissionFile()
+				if missionPath == "" {
+					fmt.Println("  Warning: cannot find mission.js, skipping planner")
+				} else {
+					services, mErr := planner.ParseMissionFile(missionPath)
+					if mErr != nil {
+						fmt.Printf("  Warning: parse mission: %v, skipping planner\n", mErr)
+					} else {
+						for _, lead := range invOut.Leads {
+							if lead.AggregateScore < threshold {
+								continue
+							}
+							// Run semantic match + plan for each lead
+							corpus := planner.BuildCorpus(services, "finance")
+							matches := planner.MatchTextToUseCases(
+								lead.LeadID, corpus, 5, 0.1)
+							_ = matches // enrichment for future use
+
+							// Build minimal context and run pipeline
+							ctx := &planner.ProspectContext{
+								LeadID:        lead.LeadID,
+								ServiceScores: make(map[string]float64),
+								Findings:      make(map[string]string),
+							}
+							planCfg := planner.ProspectToPlanConfig(ctx, planSchema)
+							result := planner.RunMissionPipeline(services, "finance", planCfg)
+
+							if result != nil {
+								schemaObj := planner.LookupSchema(planSchema)
+								doc := planner.BuildRequirementsDoc(result, schemaObj)
+
+								if saveReports && reportDir != "" {
+									dir := filepath.Join(reportDir, lead.LeadID)
+									if mkErr := os.MkdirAll(dir, 0755); mkErr == nil {
+										reqMD := planner.FormatRequirementsMarkdown(doc, planCfg)
+										_ = os.WriteFile(filepath.Join(dir, "requirements.md"), []byte(reqMD), 0644)
+										archMD := planner.FormatArchitectureMarkdown(doc, result.FeatureGraphs)
+										_ = os.WriteFile(filepath.Join(dir, "architecture.md"), []byte(archMD), 0644)
+									}
+								}
+
+								planned++
+								fmt.Printf("  Planned %s: %d coords, %d requirements\n",
+									lead.LeadID, len(result.Coordinates), doc.Provenance.RequirementCount)
+							}
+						}
+					}
+				}
+			}
+
 			if asJSON {
 				summary := map[string]interface{}{
 					"investigated": invOut.Investigated,
 					"drafted":      drafted,
+					"planned":      planned,
 					"leads":        invOut.Leads,
 				}
 				b, _ := json.MarshalIndent(summary, "", "  ")
 				fmt.Println(string(b))
 			} else {
-				fmt.Printf("\nPipeline complete: %d investigated, %d outreach drafted (threshold %.0f)\n",
-					invOut.Investigated, drafted, threshold)
+				fmt.Printf("\nPipeline complete: %d investigated, %d outreach drafted, %d planned (threshold %.0f)\n",
+					invOut.Investigated, drafted, planned, threshold)
 			}
 
 			return nil
@@ -1227,6 +1290,10 @@ func cmdProspectPipeline(cfg *config.Config, st store.Store) *cobra.Command {
 	cmd.Flags().Float64Var(&threshold, "threshold", 60.0, "Min aggregate score for outreach draft")
 	cmd.Flags().StringVar(&signalType, "signal-type", "", "Filter by signal type (vulnerability, regulatory, performance, incident)")
 	cmd.Flags().StringVar(&targetName, "target", "", "Target company name or ID for targeted pipeline")
+	cmd.Flags().BoolVar(&usePlanner, "planner", false, "Run lagrangian planner after investigation")
+	cmd.Flags().StringVar(&planSchema, "schema", "finance", "Aggregation schema for planner: default, finance, or minimal")
+	cmd.Flags().BoolVar(&saveReports, "save-reports", false, "Save plan output to --report-dir")
+	cmd.Flags().StringVar(&reportDir, "report-dir", "", "Directory for saved plan reports")
 	return cmd
 }
 
@@ -1569,15 +1636,23 @@ func cmdProspectTargetRemove(cfg *config.Config, st store.Store) *cobra.Command 
 
 func cmdProspectReport(cfg *config.Config, st store.Store) *cobra.Command {
 	var (
-		asJSON  bool
-		output  string
-		compile bool
+		asJSON       bool
+		output       string
+		compile      bool
+		usePlanner   bool
+		planSchema   string
 	)
 
 	cmd := &cobra.Command{
 		Use:         "report <target_name_or_id>",
 		Short:       "Generate a LaTeX research report for a target company",
-		Long:        "Generate a LaTeX research report for a target company\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		Long: `Generate a LaTeX research report for a target company.
+
+With --planner, inject lagrangian planner sections (Architecture Overview,
+Implementation Workstreams, MVP Roadmap, Tool Coverage) into the report.
+
+Requires: Pro plan or higher
+Upgrade: https://haiphen.io/#pricing`,
 		Annotations: map[string]string{"tier": "pro", "gate": "prospect"},
 		Args:        cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -1600,6 +1675,21 @@ func cmdProspectReport(cfg *config.Config, st store.Store) *cobra.Command {
 				"/v1/prospect/targets/"+targetID+"/report?format=latex", token)
 			if err != nil {
 				return err
+			}
+
+			// Optionally inject planner sections
+			if usePlanner {
+				fmt.Println("Injecting planner sections...")
+				plannerLatex := fetchPlannerSections(cmd, cfg, token, targetID, planSchema)
+				if plannerLatex != "" {
+					// Insert before \end{document}
+					content := string(data)
+					endDocIdx := strings.LastIndex(content, "\\end{document}")
+					if endDocIdx > 0 {
+						content = content[:endDocIdx] + "\n" + plannerLatex + "\n" + content[endDocIdx:]
+						data = []byte(content)
+					}
+				}
 			}
 
 			if asJSON {
@@ -1641,9 +1731,6 @@ func cmdProspectReport(cfg *config.Config, st store.Store) *cobra.Command {
 
 				pdfPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".pdf"
 				// Run pdflatex twice for LastPage ref resolution.
-				// pdflatex may exit non-zero on first run (e.g. font generation) but
-				// still produce a valid PDF, so always attempt the second pass and
-				// check for the output file rather than relying solely on exit code.
 				_ = util.RunCommand("pdflatex", "-interaction=nonstopmode", "-output-directory="+outDir, outPath)
 				_ = util.RunCommand("pdflatex", "-interaction=nonstopmode", "-output-directory="+outDir, outPath)
 
@@ -1662,7 +1749,61 @@ func cmdProspectReport(cfg *config.Config, st store.Store) *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
 	cmd.Flags().StringVar(&output, "output", "", "Output file path (default: haiphen-report-{slug}-{date}.tex)")
 	cmd.Flags().BoolVar(&compile, "compile", false, "Compile LaTeX to PDF using pdflatex")
+	cmd.Flags().BoolVar(&usePlanner, "planner", false, "Inject lagrangian planner sections into report")
+	cmd.Flags().StringVar(&planSchema, "schema", "finance", "Aggregation schema for planner: default, finance, or minimal")
 	return cmd
+}
+
+// fetchPlannerSections loads investigation plans for a target and renders them as LaTeX.
+func fetchPlannerSections(cmd *cobra.Command, cfg *config.Config, token, targetID, schema string) string {
+	// Fetch investigations for this target
+	invData, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin,
+		"/v1/prospect/investigations?target_id="+targetID, token)
+	if err != nil {
+		fmt.Printf("  Warning: could not fetch investigations: %v\n", err)
+		return ""
+	}
+
+	var invList struct {
+		Items []struct {
+			InvestigationID string `json:"investigation_id"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(invData, &invList) != nil || len(invList.Items) == 0 {
+		fmt.Println("  No investigations found for target")
+		return ""
+	}
+
+	// Try to load stored plans
+	var allDocs []*planner.RequirementsDoc
+	for _, inv := range invList.Items {
+		planData, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin,
+			"/v1/prospect/investigations/"+inv.InvestigationID+"/plan", token)
+		if err != nil {
+			continue
+		}
+
+		var plan struct {
+			RequirementsJSON string `json:"requirements_json"`
+		}
+		if json.Unmarshal(planData, &plan) != nil || plan.RequirementsJSON == "" {
+			continue
+		}
+
+		var doc planner.RequirementsDoc
+		if json.Unmarshal([]byte(plan.RequirementsJSON), &doc) == nil {
+			allDocs = append(allDocs, &doc)
+		}
+	}
+
+	if len(allDocs) == 0 {
+		fmt.Println("  No stored plans found; run 'prospect plan <investigation_id>' first")
+		return ""
+	}
+
+	// Render the first (most recent) plan as LaTeX
+	fmt.Printf("  Found %d plan(s), rendering LaTeX sections\n", len(allDocs))
+	return report.RequirementsToLaTeX(allDocs[0])
 }
 
 // resolveTargetID looks up a target by name and returns its target_id.
@@ -1681,4 +1822,761 @@ func resolveTargetID(cmd *cobra.Command, cfg *config.Config, token, name string)
 		return "", fmt.Errorf("target %q not found", name)
 	}
 	return out.Items[0].TargetID, nil
+}
+
+// findMissionFile locates mission.js by searching common locations relative to the CLI binary.
+func findMissionFile() string {
+	candidates := []string{
+		filepath.Join(os.Getenv("HOME"), "Desktop", "haiphen-aboutme", "docs", "components", "mission", "mission.js"),
+	}
+	// Also check relative to executable
+	if exe, err := os.Executable(); err == nil {
+		root := filepath.Dir(filepath.Dir(exe))
+		candidates = append(candidates,
+			filepath.Join(root, "docs", "components", "mission", "mission.js"),
+			filepath.Join(root, "..", "docs", "components", "mission", "mission.js"),
+		)
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return ""
+}
+
+// ---- prospect match ----
+
+func cmdProspectMatch(cfg *config.Config, st store.Store) *cobra.Command {
+	var (
+		asJSON    bool
+		lens      string
+		topK      int
+		threshold float64
+		text      string
+		mission   string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "match [lead_id]",
+		Short: "Semantic use-case matching — score text against mission.js use cases",
+		Long: `Score arbitrary text (or a lead's description) against all mission.js use cases
+using TF-IDF cosine similarity. Returns ranked matches showing which services
+and use cases are most relevant.
+
+Use --text for ad-hoc matching, or pass a lead_id to match against a lead's description.`,
+		Annotations: map[string]string{"tier": "free"},
+		Args:        cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// Resolve input text
+			matchText := text
+			if matchText == "" && len(args) == 1 {
+				// Fetch lead from API
+				token, err := requireToken(st)
+				if err != nil {
+					return err
+				}
+				data, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin, "/v1/prospect/leads/"+args[0], token)
+				if err != nil {
+					return fmt.Errorf("fetch lead: %w", err)
+				}
+				var lead struct {
+					EntityName      string `json:"entity_name"`
+					VulnerabilityID string `json:"vulnerability_id"`
+					Description     string `json:"description"`
+					ClaudeSummary   string `json:"claude_summary"`
+				}
+				if err := json.Unmarshal(data, &lead); err != nil {
+					return fmt.Errorf("parse lead: %w", err)
+				}
+				matchText = lead.EntityName + " " + lead.VulnerabilityID + " " + lead.Description + " " + lead.ClaudeSummary
+			}
+			if matchText == "" {
+				return fmt.Errorf("provide --text or a lead_id")
+			}
+
+			// Load mission.js
+			missionPath := mission
+			if missionPath == "" {
+				missionPath = findMissionFile()
+			}
+			if missionPath == "" {
+				return fmt.Errorf("cannot find mission.js; use --mission to specify path")
+			}
+
+			services, err := planner.ParseMissionFile(missionPath)
+			if err != nil {
+				return fmt.Errorf("parse mission: %w", err)
+			}
+
+			corpus := planner.BuildCorpus(services, lens)
+			matches := planner.MatchTextToUseCases(matchText, corpus, topK, threshold)
+
+			if asJSON {
+				b, _ := json.MarshalIndent(matches, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			}
+
+			if len(matches) == 0 {
+				fmt.Println("No matches above threshold")
+				return nil
+			}
+
+			fmt.Printf("%-8s %-30s %-8s %s\n", "SERVICE", "USE CASE", "SCORE", "MATCHED TERMS")
+			fmt.Println(strings.Repeat("-", 90))
+			for _, m := range matches {
+				title := m.UseCaseTitle
+				if len(title) > 30 {
+					title = title[:27] + "..."
+				}
+				terms := strings.Join(m.MatchedTerms, ", ")
+				if len(terms) > 30 {
+					terms = terms[:27] + "..."
+				}
+				fmt.Printf("%-8s %-30s %-8.3f %s\n", m.Service, title, m.Score, terms)
+			}
+
+			// Service summary
+			svcScores := planner.MatchLeadToServices(matches)
+			fmt.Printf("\nService scores:\n")
+			for svc, score := range svcScores {
+				fmt.Printf("  %s: %.3f\n", svc, score)
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
+	cmd.Flags().StringVar(&lens, "lens", "finance", "Mission lens: tech or finance")
+	cmd.Flags().IntVar(&topK, "top", 5, "Max matches to return")
+	cmd.Flags().Float64Var(&threshold, "threshold", 0.3, "Min cosine similarity score")
+	cmd.Flags().StringVar(&text, "text", "", "Ad-hoc text to match (instead of lead_id)")
+	cmd.Flags().StringVar(&mission, "mission", "", "Path to mission.js (auto-detect if omitted)")
+	return cmd
+}
+
+// ---- prospect plan ----
+
+func cmdProspectPlan(cfg *config.Config, st store.Store) *cobra.Command {
+	var (
+		asJSON  bool
+		output  string
+		split   bool
+		schema  string
+		lens    string
+		mission string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "plan <investigation_id>",
+		Short: "Run lagrangian planner on investigation findings → requirements",
+		Long: `Pipe investigation results through the full lagrangian solver to generate
+structured requirements with mathematical provenance.
+
+Fetches the investigation from the API, converts findings to mission-like text,
+runs the full pipeline (triples → tensor → Tucker → coordinates → graph → tools → requirements),
+and outputs requirements.md + architecture.md.`,
+		Annotations: map[string]string{"tier": "pro", "audit": "1", "gate": "prospect"},
+		Args:        cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+
+			investigationID := args[0]
+
+			// Fetch investigation
+			fmt.Printf("Fetching investigation %s...\n", investigationID)
+			invData, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin,
+				"/v1/prospect/investigations/"+investigationID, token)
+			if err != nil {
+				return fmt.Errorf("fetch investigation: %w", err)
+			}
+
+			var inv struct {
+				InvestigationID string  `json:"investigation_id"`
+				LeadID          string  `json:"lead_id"`
+				EntityName      string  `json:"entity_name"`
+				VulnerabilityID string  `json:"vulnerability_id"`
+				AggregateScore  float64 `json:"aggregate_score"`
+				ClaudeSummary   *struct {
+					Summary         string   `json:"summary"`
+					Impact          string   `json:"impact"`
+					Recommendations []string `json:"recommendations"`
+				} `json:"claude_summary"`
+				Steps []struct {
+					Service        string   `json:"service"`
+					Score          *float64 `json:"score"`
+					Findings       []string `json:"findings"`
+					Recommendation string   `json:"recommendation"`
+				} `json:"steps"`
+				Requirements []struct {
+					Category    string `json:"category"`
+					Description string `json:"description"`
+				} `json:"requirements"`
+			}
+			if err := json.Unmarshal(invData, &inv); err != nil {
+				return fmt.Errorf("parse investigation: %w", err)
+			}
+
+			// Fetch lead for description
+			fmt.Printf("Fetching lead %s...\n", inv.LeadID)
+			leadData, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin,
+				"/v1/prospect/leads/"+inv.LeadID, token)
+			if err != nil {
+				return fmt.Errorf("fetch lead: %w", err)
+			}
+
+			var lead struct {
+				Description   string `json:"description"`
+				ClaudeSummary string `json:"claude_summary"`
+				Severity      string `json:"severity"`
+			}
+			if err := json.Unmarshal(leadData, &lead); err != nil {
+				return fmt.Errorf("parse lead: %w", err)
+			}
+
+			// Build ProspectContext
+			ctx := &planner.ProspectContext{
+				LeadID:          inv.LeadID,
+				EntityName:      inv.EntityName,
+				VulnerabilityID: inv.VulnerabilityID,
+				Findings:        make(map[string]string),
+				ServiceScores:   make(map[string]float64),
+			}
+
+			// Summary
+			ctx.Summary = lead.Description + " " + lead.ClaudeSummary
+			if inv.ClaudeSummary != nil {
+				ctx.Summary += " " + inv.ClaudeSummary.Summary + " " + inv.ClaudeSummary.Impact
+			}
+
+			// Service scores and findings
+			for _, step := range inv.Steps {
+				if step.Score != nil {
+					ctx.ServiceScores[step.Service] = *step.Score
+				}
+				ctx.Findings[step.Service] = strings.Join(step.Findings, "; ") + " " + step.Recommendation
+			}
+
+			// Requirements
+			for _, r := range inv.Requirements {
+				ctx.Requirements = append(ctx.Requirements, fmt.Sprintf("[%s] %s", r.Category, r.Description))
+			}
+
+			// Load mission.js
+			missionPath := mission
+			if missionPath == "" {
+				missionPath = findMissionFile()
+			}
+			if missionPath == "" {
+				return fmt.Errorf("cannot find mission.js; use --mission to specify path")
+			}
+
+			services, err := planner.ParseMissionFile(missionPath)
+			if err != nil {
+				return fmt.Errorf("parse mission: %w", err)
+			}
+
+			// Run planner pipeline
+			fmt.Println("Running lagrangian pipeline...")
+			planCfg := planner.ProspectToPlanConfig(ctx, schema)
+			result := planner.RunMissionPipeline(services, lens, planCfg)
+
+			if result == nil {
+				return fmt.Errorf("pipeline produced no result")
+			}
+
+			// Build requirements doc
+			schemaObj := planner.LookupSchema(schema)
+			doc := planner.BuildRequirementsDoc(result, schemaObj)
+
+			fmt.Printf("Coordinates: %d  Requirements: %d\n",
+				len(result.Coordinates), doc.Provenance.RequirementCount)
+
+			if asJSON {
+				b, _ := json.MarshalIndent(doc, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			}
+
+			// Determine output directory
+			outDir := output
+			if outDir == "" {
+				outDir = fmt.Sprintf("investigation_%s", investigationID)
+			}
+
+			if split {
+				if err := os.MkdirAll(outDir, 0755); err != nil {
+					return fmt.Errorf("create output dir: %w", err)
+				}
+
+				// requirements.md
+				reqMD := planner.FormatRequirementsMarkdown(doc, planCfg)
+				if err := os.WriteFile(filepath.Join(outDir, "requirements.md"), []byte(reqMD), 0644); err != nil {
+					return fmt.Errorf("write requirements.md: %w", err)
+				}
+
+				// architecture.md
+				archMD := planner.FormatArchitectureMarkdown(doc, result.FeatureGraphs)
+				if err := os.WriteFile(filepath.Join(outDir, "architecture.md"), []byte(archMD), 0644); err != nil {
+					return fmt.Errorf("write architecture.md: %w", err)
+				}
+
+				// requirements.json
+				reqJSON, _ := json.MarshalIndent(doc, "", "  ")
+				if err := os.WriteFile(filepath.Join(outDir, "requirements.json"), reqJSON, 0644); err != nil {
+					return fmt.Errorf("write requirements.json: %w", err)
+				}
+
+				// spec.json (PlanResult)
+				specJSON, _ := json.MarshalIndent(result, "", "  ")
+				if err := os.WriteFile(filepath.Join(outDir, "spec.json"), specJSON, 0644); err != nil {
+					return fmt.Errorf("write spec.json: %w", err)
+				}
+
+				// prospect_context.json
+				ctxJSON, _ := json.MarshalIndent(ctx, "", "  ")
+				if err := os.WriteFile(filepath.Join(outDir, "prospect_context.json"), ctxJSON, 0644); err != nil {
+					return fmt.Errorf("write prospect_context.json: %w", err)
+				}
+
+				// Per-coordinate markdown
+				for i, coord := range doc.Coordinates {
+					coordFile := fmt.Sprintf("coord_%d_%s.md", i, sanitizeFilename(coord.Name))
+					coordMD := formatCoordinateMarkdown(coord)
+					if err := os.WriteFile(filepath.Join(outDir, coordFile), []byte(coordMD), 0644); err != nil {
+						return fmt.Errorf("write %s: %w", coordFile, err)
+					}
+				}
+
+				fmt.Printf("Output written to %s/\n", outDir)
+			} else {
+				// Print requirements markdown to stdout
+				fmt.Println(planner.FormatRequirementsMarkdown(doc, planCfg))
+			}
+
+			// Also store plan via API if possible
+			planPayload := map[string]interface{}{
+				"investigation_id": investigationID,
+				"schema":           schema,
+				"coordinates_count": len(result.Coordinates),
+				"requirements_count": doc.Provenance.RequirementCount,
+			}
+			_, _ = util.ServicePost(cmd.Context(), cfg.APIOrigin,
+				"/v1/prospect/investigations/"+investigationID+"/plan", token, planPayload)
+
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Output directory (default: investigation_<id>)")
+	cmd.Flags().BoolVar(&split, "split", false, "Write split output files (requirements.md, architecture.md, etc.)")
+	cmd.Flags().StringVar(&schema, "schema", "finance", "Aggregation schema: default, finance, or minimal")
+	cmd.Flags().StringVar(&lens, "lens", "finance", "Mission lens: tech or finance")
+	cmd.Flags().StringVar(&mission, "mission", "", "Path to mission.js (auto-detect if omitted)")
+	return cmd
+}
+
+// sanitizeFilename replaces non-alphanumeric chars with underscores.
+func sanitizeFilename(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
+}
+
+// formatCoordinateMarkdown renders one coordinate's requirements as markdown.
+func formatCoordinateMarkdown(coord planner.CoordinateRequirement) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("# %s\n\n", coord.DisplayName))
+	b.WriteString(fmt.Sprintf("**Mass**: %.3f  **Damping**: %.3f\n\n", coord.Mass, coord.Damping))
+
+	if len(coord.Tools) > 0 {
+		b.WriteString("## Tools\n\n")
+		for _, t := range coord.Tools {
+			b.WriteString(fmt.Sprintf("- **%s** (%s): %s\n", t.Name, t.ToolType, t.Description))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(coord.Items) > 0 {
+		b.WriteString("## Requirements\n\n")
+		for _, item := range coord.Items {
+			b.WriteString(fmt.Sprintf("### %s\n\n", item.Title))
+			b.WriteString(fmt.Sprintf("%s\n\n", item.Description))
+			b.WriteString(fmt.Sprintf("- Tier: %d  Score: %.3f  Asset: %s\n", item.Tier, item.Score, item.AssetType))
+			if len(item.DependsOn) > 0 {
+				b.WriteString(fmt.Sprintf("- Depends on: %s\n", strings.Join(item.DependsOn, ", ")))
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	return b.String()
+}
+
+// ---- prospect feedback ----
+
+func cmdProspectFeedback(cfg *config.Config, st store.Store) *cobra.Command {
+	var (
+		asJSON bool
+		limit  int
+	)
+
+	cmd := &cobra.Command{
+		Use:   "feedback",
+		Short: "Analyze plan quality and propose improved use-case rules",
+		Long: `Analyze recent investigations and their plans to identify:
+- Mismatches between investigation scores and semantic match scores
+- Low-quality plans (low congruence score)
+- Proposed new use_case_rules based on successful match patterns
+- Matcher threshold suggestions`,
+		Annotations: map[string]string{"tier": "pro", "gate": "prospect"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+
+			// Fetch recent investigations
+			params := url.Values{}
+			if limit > 0 {
+				params.Set("limit", fmt.Sprintf("%d", limit))
+			}
+			path := "/v1/prospect/investigations"
+			if len(params) > 0 {
+				path += "?" + params.Encode()
+			}
+
+			invData, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin, path, token)
+			if err != nil {
+				return fmt.Errorf("fetch investigations: %w", err)
+			}
+
+			var invList struct {
+				Items []struct {
+					InvestigationID string  `json:"investigation_id"`
+					LeadID          string  `json:"lead_id"`
+					EntityName      string  `json:"entity_name"`
+					AggregateScore  float64 `json:"aggregate_score"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(invData, &invList); err != nil {
+				return fmt.Errorf("parse investigations: %w", err)
+			}
+
+			// Load mission.js for matching
+			missionPath := findMissionFile()
+			var corpus *planner.Corpus
+			if missionPath != "" {
+				services, err := planner.ParseMissionFile(missionPath)
+				if err == nil {
+					corpus = planner.BuildCorpus(services, "finance")
+				}
+			}
+
+			type feedbackItem struct {
+				InvestigationID string  `json:"investigation_id"`
+				EntityName      string  `json:"entity_name"`
+				InvScore        float64 `json:"investigation_score"`
+				MatchScore      float64 `json:"match_score"`
+				Gap             float64 `json:"gap"`
+				TopService      string  `json:"top_service"`
+			}
+
+			var mismatches []feedbackItem
+			var proposals []map[string]interface{}
+
+			for _, inv := range invList.Items {
+				if corpus == nil {
+					continue
+				}
+
+				// Fetch lead for text
+				leadData, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin,
+					"/v1/prospect/leads/"+inv.LeadID, token)
+				if err != nil {
+					continue
+				}
+
+				var lead struct {
+					Description   string `json:"description"`
+					ClaudeSummary string `json:"claude_summary"`
+				}
+				if json.Unmarshal(leadData, &lead) != nil {
+					continue
+				}
+
+				matchText := inv.EntityName + " " + lead.Description + " " + lead.ClaudeSummary
+				matches := planner.MatchTextToUseCases(matchText, corpus, 3, 0.1)
+				maxMatch := 0.0
+				topSvc := ""
+				for _, m := range matches {
+					if m.Score > maxMatch {
+						maxMatch = m.Score
+						topSvc = m.Service
+					}
+				}
+
+				// Identify mismatches (high inv score + low match, or vice versa)
+				invNorm := inv.AggregateScore / 100.0
+				gap := invNorm - maxMatch
+				if gap > 0.3 || gap < -0.3 {
+					mismatches = append(mismatches, feedbackItem{
+						InvestigationID: inv.InvestigationID,
+						EntityName:      inv.EntityName,
+						InvScore:        inv.AggregateScore,
+						MatchScore:      maxMatch,
+						Gap:             gap,
+						TopService:      topSvc,
+					})
+				}
+
+				// Propose rules for high-quality matches with consistent patterns
+				if maxMatch > 0.5 && inv.AggregateScore > 70 {
+					svcScores := planner.MatchLeadToServices(matches)
+					svcs := make([]string, 0, len(svcScores))
+					for s := range svcScores {
+						svcs = append(svcs, s)
+					}
+					proposals = append(proposals, map[string]interface{}{
+						"name":           fmt.Sprintf("auto_%s_%s", topSvc, sanitizeFilename(inv.EntityName)),
+						"match_keywords": matchText[:min(100, len(matchText))],
+						"services":       svcs,
+						"confidence":     maxMatch,
+						"evidence_lead":  inv.LeadID,
+					})
+				}
+			}
+
+			result := map[string]interface{}{
+				"mismatches":      mismatches,
+				"proposed_rules":  proposals,
+				"investigations":  len(invList.Items),
+				"corpus_docs":     0,
+			}
+			if corpus != nil {
+				result["corpus_docs"] = corpus.NumDocs
+			}
+
+			if asJSON {
+				b, _ := json.MarshalIndent(result, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			}
+
+			fmt.Printf("Analyzed %d investigations (corpus: %d docs)\n\n", len(invList.Items), corpus.NumDocs)
+
+			if len(mismatches) > 0 {
+				fmt.Println("Mismatches (investigation score vs. semantic match):")
+				fmt.Printf("%-38s %-20s %-8s %-8s %-8s %s\n", "INVESTIGATION", "ENTITY", "INV", "MATCH", "GAP", "TOP SVC")
+				fmt.Println(strings.Repeat("-", 100))
+				for _, m := range mismatches {
+					name := m.EntityName
+					if len(name) > 20 {
+						name = name[:17] + "..."
+					}
+					fmt.Printf("%-38s %-20s %-8.1f %-8.3f %-8.3f %s\n",
+						m.InvestigationID, name, m.InvScore, m.MatchScore, m.Gap, m.TopService)
+				}
+			} else {
+				fmt.Println("No significant mismatches found")
+			}
+
+			if len(proposals) > 0 {
+				fmt.Printf("\nProposed rules (%d):\n", len(proposals))
+				for _, p := range proposals {
+					fmt.Printf("  %s: services=%v confidence=%.3f\n",
+						p["name"], p["services"], p["confidence"])
+				}
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
+	cmd.Flags().IntVar(&limit, "limit", 20, "Max recent investigations to analyze")
+	return cmd
+}
+
+// ---- prospect implement ----
+
+func cmdProspectImplement(cfg *config.Config, st store.Store) *cobra.Command {
+	var (
+		asJSON bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "implement <investigation_id>",
+		Short: "Generate implementation checklist from planner ToolSpecs",
+		Long: `Load the investigation plan, extract all ToolSpecs, cross-reference against
+existing haiphen-cli commands, and generate an implementation checklist showing
+existing (done) vs missing (todo) CLI commands.`,
+		Annotations: map[string]string{"tier": "free", "gate": "prospect"},
+		Args:        cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+
+			investigationID := args[0]
+
+			// Fetch investigation plan
+			planData, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin,
+				"/v1/prospect/investigations/"+investigationID+"/plan", token)
+			if err != nil {
+				return fmt.Errorf("fetch plan: %w (run 'prospect plan %s' first?)", err, investigationID)
+			}
+
+			var plan struct {
+				SpecJSON         string `json:"spec_json"`
+				RequirementsJSON string `json:"requirements_json"`
+			}
+			if err := json.Unmarshal(planData, &plan); err != nil {
+				return fmt.Errorf("parse plan: %w", err)
+			}
+
+			// Parse requirements doc from stored JSON
+			var doc planner.RequirementsDoc
+			if plan.RequirementsJSON != "" {
+				if err := json.Unmarshal([]byte(plan.RequirementsJSON), &doc); err != nil {
+					return fmt.Errorf("parse requirements JSON: %w", err)
+				}
+			}
+
+			// Collect all ToolSpecs
+			var allTools []planner.ToolSpec
+			for _, coord := range doc.Coordinates {
+				allTools = append(allTools, coord.Tools...)
+			}
+
+			if len(allTools) == 0 {
+				fmt.Println("No ToolSpecs found in plan")
+				return nil
+			}
+
+			// Cross-reference against existing commands
+			existingCmds := getExistingCommands(cmd.Root())
+
+			type checkItem struct {
+				Name     string `json:"name"`
+				Type     string `json:"tool_type"`
+				Exists   bool   `json:"exists"`
+				Coord    string `json:"coordinate"`
+				Tier     int    `json:"tier"`
+				DependsOn []string `json:"depends_on,omitempty"`
+			}
+
+			var items []checkItem
+			existing := 0
+			missing := 0
+
+			for _, coord := range doc.Coordinates {
+				for _, tool := range coord.Tools {
+					exists := false
+					if tool.ToolType == planner.ToolCLI {
+						// Check against existing commands
+						for _, ec := range existingCmds {
+							if strings.Contains(strings.ToLower(ec), strings.ToLower(tool.Name)) {
+								exists = true
+								break
+							}
+						}
+					}
+					if exists {
+						existing++
+					} else {
+						missing++
+					}
+					items = append(items, checkItem{
+						Name:      tool.Name,
+						Type:      string(tool.ToolType),
+						Exists:    exists,
+						Coord:     coord.Name,
+						Tier:      tool.Tier,
+						DependsOn: tool.DependsOn,
+					})
+				}
+			}
+
+			if asJSON {
+				result := map[string]interface{}{
+					"investigation_id": investigationID,
+					"total_tools":      len(items),
+					"existing":         existing,
+					"missing":          missing,
+					"items":            items,
+				}
+				b, _ := json.MarshalIndent(result, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			}
+
+			fmt.Printf("Implementation checklist for investigation %s\n", investigationID)
+			fmt.Printf("Total: %d tools  Existing: %d  Missing: %d\n\n", len(items), existing, missing)
+
+			fmt.Printf("%-4s %-30s %-10s %-20s %-5s %s\n", "STAT", "TOOL", "TYPE", "COORDINATE", "TIER", "DEPENDS")
+			fmt.Println(strings.Repeat("-", 100))
+
+			for _, item := range items {
+				stat := "[ ]"
+				if item.Exists {
+					stat = "[x]"
+				}
+				name := item.Name
+				if len(name) > 30 {
+					name = name[:27] + "..."
+				}
+				coord := item.Coord
+				if len(coord) > 20 {
+					coord = coord[:17] + "..."
+				}
+				deps := strings.Join(item.DependsOn, ", ")
+				if len(deps) > 20 {
+					deps = deps[:17] + "..."
+				}
+				fmt.Printf("%-4s %-30s %-10s %-20s %-5d %s\n",
+					stat, name, item.Type, coord, item.Tier, deps)
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
+	return cmd
+}
+
+// getExistingCommands walks the cobra command tree and returns all command paths.
+func getExistingCommands(root *cobra.Command) []string {
+	var cmds []string
+	var walk func(cmd *cobra.Command, prefix string)
+	walk = func(cmd *cobra.Command, prefix string) {
+		path := prefix
+		if path != "" {
+			path += " "
+		}
+		path += cmd.Name()
+		if cmd.HasSubCommands() {
+			for _, sub := range cmd.Commands() {
+				walk(sub, path)
+			}
+		} else {
+			cmds = append(cmds, path)
+		}
+	}
+	walk(root, "")
+	return cmds
 }

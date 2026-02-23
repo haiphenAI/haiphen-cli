@@ -527,14 +527,15 @@ type PhaseCoordinate struct {
 
 // ProvenanceSummary is the audit trail summary — counts at each level.
 type ProvenanceSummary struct {
-	TripleCount      int     `json:"triple_count"`
-	TensorNonzeros   int     `json:"tensor_nonzeros"`
-	CoordinateCount  int     `json:"coordinate_count"`
-	GraphNodeCount   int     `json:"graph_node_count"`
-	GraphEdgeCount   int     `json:"graph_edge_count"`
-	ToolCount        int     `json:"tool_count"`
-	RequirementCount int     `json:"requirement_count"`
-	SignalFidelity   float64 `json:"signal_fidelity"` // estimated % of signal preserved
+	TripleCount         int     `json:"triple_count"`
+	TensorNonzeros      int     `json:"tensor_nonzeros"`
+	CoordinateCount     int     `json:"coordinate_count"`
+	GraphNodeCount      int     `json:"graph_node_count"`
+	GraphEdgeCount      int     `json:"graph_edge_count"`
+	ToolCount           int     `json:"tool_count"`
+	RequirementCount    int     `json:"requirement_count"`
+	SignalFidelity      float64 `json:"signal_fidelity"`       // estimated % of signal preserved
+	ReconstructionError float64 `json:"reconstruction_error"`  // ||T - T̂||_F / ||T||_F (0 if not computed)
 }
 
 // ---- Builder: the composed functor ----

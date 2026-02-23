@@ -9,28 +9,66 @@ import (
 // verbCanon maps extracted verbs to canonical action categories.
 // Unknown verbs pass through unchanged.
 var verbCanon = map[string]string{
-	"extract":   "acquire",
-	"fetch":     "acquire",
-	"ingest":    "acquire",
-	"load":      "acquire",
-	"collect":   "acquire",
-	"detect":    "acquire",
+	// acquire — observation, retrieval, connection
+	"extract":     "acquire",
+	"fetch":       "acquire",
+	"ingest":      "acquire",
+	"load":        "acquire",
+	"collect":     "acquire",
+	"detect":      "acquire",
+	"capture":     "acquire",
+	"scan":        "acquire",
+	"monitor":     "acquire",
+	"trace":       "acquire",
+	"query":       "acquire",
+	"connect":     "acquire",
+	"discover":    "acquire",
+	"login":       "acquire",
+	"init":        "acquire",
+	"tap":         "acquire",
+	"pull":        "acquire",
+	"receive":     "acquire",
 
-	"analyze":   "transform",
-	"compute":   "transform",
-	"score":     "transform",
-	"evaluate":  "transform",
-	"correlate": "transform",
+	// transform — analysis, computation, validation
+	"analyze":     "transform",
+	"compute":     "transform",
+	"score":       "transform",
+	"evaluate":    "transform",
+	"correlate":   "transform",
+	"assess":      "transform",
+	"classify":    "transform",
+	"investigate": "transform",
+	"simulate":    "transform",
+	"stress":      "transform",
+	"decode":      "transform",
+	"confirm":     "transform",
+	"reconstruct": "transform",
+	"validate":    "transform",
 
+	// enrich — linking, building, augmentation
 	"enrich":    "enrich",
 	"map":       "enrich",
+	"integrate": "enrich",
+	"link":      "enrich",
+	"implement": "enrich",
 
+	// aggregate
 	"aggregate": "aggregate",
 
-	"store":     "persist",
+	// persist — recording, registration
+	"store":    "persist",
+	"register": "persist",
 
-	"deliver":   "deliver",
-	"generate":  "deliver",
+	// deliver — output, execution, deployment
+	"deliver":  "deliver",
+	"generate": "deliver",
+	"emit":     "deliver",
+	"deploy":   "deliver",
+	"report":   "deliver",
+	"trade":    "deliver",
+	"call":     "deliver",
+	"build":    "deliver",
+	"send":     "deliver",
 }
 
 // suffixCluster maps the last underscore-delimited token of an object name
@@ -39,7 +77,7 @@ var suffixCluster = map[string]string{
 	// Structure types
 	"graph": "structure", "dag": "structure", "map": "structure",
 	// Report/analysis outputs
-	"report": "report", "analysis": "report",
+	"report": "report", "analysis": "report", "reports": "report", "reporting": "report",
 	// Persistent stores
 	"base": "store", "database": "store", "registries": "store",
 	"registry": "store", "keyring": "store",
@@ -56,6 +94,21 @@ var suffixCluster = map[string]string{
 	// Pass-through categories (mapped for explicitness)
 	"vulnerabilities": "vulnerability", "sequences": "sequence",
 	"interfaces": "interface",
+	// Operational categories (from structured extraction)
+	"monitoring": "monitor", "scanning": "scan", "ingestion": "ingest",
+	"compliance": "compliance", "optimization": "optimization",
+	"validation": "validation", "modeling": "model",
+	"investigation": "investigation", "reconstruction": "reconstruction",
+	"protection": "protection", "intelligence": "intelligence",
+	"recommendations": "recommendation", "tracking": "tracking",
+	"deployment": "deployment", "deployments": "deployment",
+	// Action-noun suffixes (single-word objects from features/steps)
+	"deploy": "deployment", "import": "ingest", "export": "report",
+	"research": "investigation", "scenarios": "model", "rules": "compliance",
+	"network": "structure", "acceleration": "optimization",
+	"scaling": "scaling", "auto-scaling": "scaling",
+	"alerts": "alert", "alert": "alert",
+	"gate": "validation", "checks": "validation",
 }
 
 // canonicalAction returns the canonical verb for a given action.
@@ -166,10 +219,12 @@ func CompressTriplesSoft(ts *TripleSet, verbs VerbEmbedding, objects ObjectSimil
 			conf = 1.0
 		}
 
-		// Soft verb canonicalization
+		// Soft verb canonicalization: try embedding first, fall back to hard map
 		if canon, sim := verbs.BestCanon(action, 0.4); canon != "" {
 			action = canon
 			conf *= sim // Similarity modulates confidence
+		} else if canon := canonicalAction(action); canon != action {
+			action = canon // Hard map fallback — full confidence
 		}
 
 		// Soft object clustering

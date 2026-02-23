@@ -4,6 +4,93 @@ import (
 	"strings"
 )
 
+// normCLI extracts a short, meaningful identifier from a CLI command line.
+// Unlike norm() which joins all words, this strips flags, paths, URLs,
+// and compound commands to produce a concise tensor-friendly object name.
+//
+//	"haiphen secure scan --target ./package.json" → "haiphen_secure_scan"
+//	"npx wrangler deploy -c wrangler.toml"        → "npx_wrangler_deploy"
+//	"brew tap haiphenai/tap && brew install x"     → "brew_tap"
+//	"curl -X POST https://api.example.com/..."     → "curl_post"
+func normCLI(line string) string {
+	// Strip inline comments
+	if idx := strings.Index(line, " #"); idx >= 0 {
+		line = line[:idx]
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return ""
+	}
+
+	// Split compound commands (&&, ;, |) and take first
+	for _, sep := range []string{"&&", ";", "|"} {
+		if idx := strings.Index(line, sep); idx > 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+	}
+
+	// Extract meaningful words — skip flags, paths, URLs, key=value
+	words := strings.Fields(line)
+	var meaningful []string
+	for _, w := range words {
+		lower := strings.ToLower(w)
+		if strings.HasPrefix(lower, "-") {
+			continue
+		}
+		if strings.HasPrefix(lower, "./") || strings.HasPrefix(lower, "/") {
+			continue
+		}
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			continue
+		}
+		if strings.Contains(lower, "=") {
+			continue
+		}
+		if strings.Contains(lower, "/") {
+			continue // repo paths like haiphenai/tap
+		}
+		meaningful = append(meaningful, lower)
+	}
+
+	// Cap at 3 words for conciseness
+	if len(meaningful) > 3 {
+		meaningful = meaningful[:3]
+	}
+
+	if len(meaningful) == 0 {
+		return norm(line)
+	}
+	return strings.Join(meaningful, "_")
+}
+
+// normTail keeps only the last n underscore-delimited words from a normalized string.
+// This makes objects more generic so they cluster across services:
+//
+//	"pre-deployment_security_gate" (n=2) → "security_gate"
+//	"counterparty_default_modeling" (n=2) → "default_modeling"
+//	"auto-scaling" (n=2) → "auto-scaling" (1 word, unchanged)
+func normTail(s string, n int) string {
+	parts := strings.Split(s, "_")
+	if len(parts) <= n {
+		return s
+	}
+	return strings.Join(parts[len(parts)-n:], "_")
+}
+
+// isKnownVerb returns true if the word is a recognized action verb.
+// Checks both verbCanon keys and canonical verbs themselves.
+func isKnownVerb(word string) bool {
+	if _, ok := verbCanon[word]; ok {
+		return true
+	}
+	for _, canon := range []string{"acquire", "transform", "enrich", "aggregate", "persist", "deliver"} {
+		if word == canon {
+			return true
+		}
+	}
+	return false
+}
+
 // StructuredExtractionConfig controls the structured extraction bypass.
 type StructuredExtractionConfig struct {
 	Enabled           bool    // master switch (default: false)
@@ -71,6 +158,11 @@ func ExtractStructuredTriples(
 		// CLI snippets → typed triples
 		if install.Local.Snippet != "" {
 			for _, line := range splitSnippetLines(install.Local.Snippet) {
+				// Skip comment lines and curl commands (API extraction handles those)
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(strings.ToLower(trimmed), "curl ") {
+					continue
+				}
 				verb, _ := parseCLISnippet(line)
 				if verb == "" {
 					verb = "run"
@@ -78,7 +170,7 @@ func ExtractStructuredTriples(
 				ts.Triples = append(ts.Triples, Triple{
 					Service:    svcKey,
 					Action:     verb,
-					Output:     norm(line),
+					Output:     normCLI(line),
 					Evidence:   structuredTag + "cli] " + line,
 					Confidence: cfg.CLIConfidence,
 				})
@@ -88,10 +180,14 @@ func ExtractStructuredTriples(
 		// Cloud deploy commands → deploy triples
 		if install.Cloud.Snippet != "" {
 			for _, line := range splitSnippetLines(install.Cloud.Snippet) {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(strings.ToLower(trimmed), "curl ") {
+					continue
+				}
 				ts.Triples = append(ts.Triples, Triple{
 					Service:    svcKey,
 					Action:     "deploy",
-					Output:     norm(line),
+					Output:     normCLI(line),
 					Evidence:   structuredTag + "deploy] " + line,
 					Confidence: cfg.DeployConfidence,
 				})
@@ -129,12 +225,14 @@ func ExtractStructuredTriples(
 		}
 
 		// Features → triples with inferred verb
+		// normTail(1) keeps last word for maximum cross-service clustering
+		// (features are descriptive modifiers; the terminal noun carries the concept)
 		for _, f := range install.Local.Features {
 			verb := inferAction(f)
 			ts.Triples = append(ts.Triples, Triple{
 				Service:    svcKey,
 				Action:     verb,
-				Output:     norm(f),
+				Output:     normTail(norm(f), 1),
 				Evidence:   structuredTag + "feature] " + f,
 				Confidence: cfg.FeatureConfidence,
 			})
@@ -144,7 +242,7 @@ func ExtractStructuredTriples(
 			ts.Triples = append(ts.Triples, Triple{
 				Service:    svcKey,
 				Action:     verb,
-				Output:     norm(f),
+				Output:     normTail(norm(f), 1),
 				Evidence:   structuredTag + "feature] " + f,
 				Confidence: cfg.FeatureConfidence,
 			})
@@ -153,13 +251,15 @@ func ExtractStructuredTriples(
 		// Lens steps → triples
 		for _, step := range lensData.Steps {
 			verb := strings.ToLower(firstWord(step.Title))
-			if verb == "" {
-				verb = "implement"
+			if verb == "" || !isKnownVerb(verb) {
+				// firstWord may return a noun (e.g. "signals", "timeline", "portfolio")
+				// Fall back to inferAction which searches for known verbs in the title
+				verb = inferAction(step.Title)
 			}
 			ts.Triples = append(ts.Triples, Triple{
 				Service:    svcKey,
 				Action:     verb,
-				Output:     norm(step.Title),
+				Output:     normTail(norm(step.Title), 1),
 				Evidence:   structuredTag + "step] " + step.Title,
 				Confidence: cfg.FeatureConfidence,
 			})
@@ -175,7 +275,7 @@ func ExtractStructuredTriples(
 				verbs = verbs[:cfg.MaxVerbsPerUC]
 			}
 
-			ucOutput := norm(uc.Title)
+			ucOutput := normTail(norm(uc.Title), 3)
 			for _, verb := range verbs {
 				t := Triple{
 					Service:    svcKey,

@@ -156,6 +156,13 @@ func ExtractTriples(text string, serviceName string) *TripleSet {
 		}
 	}
 
+	// Extended patterns: passive voice, compound, gerund, relative clause, enumeration.
+	// These fire on the full text and add triples missed by the primary 7 patterns.
+	extended := ExtractExtendedTriples(text, serviceName)
+	for _, et := range extended {
+		addTriple(&triples, et, seen)
+	}
+
 	// If high-confidence patterns yielded nothing, fall back to general action extraction
 	if len(triples) == 0 {
 		for _, line := range lines {

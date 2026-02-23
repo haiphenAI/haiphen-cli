@@ -77,10 +77,15 @@ func TestMetricCoordinateCoverage_Empty(t *testing.T) {
 	}
 	cc := DefaultCongruenceConfig()
 	cfg := DefaultPlanConfig()
+	cfg.MergeEmptyCoords = false // explicitly disable to test correction suggestion
 	m := metricCoordinateCoverage(doc, cfg, DefaultAggregationSchema(), cc)
-	expected := 2.0 / 3.0
-	if math.Abs(m.Score-expected) > 0.01 {
-		t.Errorf("expected score≈%.4f, got %.4f", expected, m.Score)
+	// Entropy-based: 2 coords with 1 item each, 1 empty.
+	// entropy(0.5,0.5)/log2(3) ≈ 0.63 × (2/3 empty penalty) ≈ 0.42
+	if m.Score > 0.85 {
+		t.Errorf("expected score below target (0.85) due to empty coord + uneven dist, got %.4f", m.Score)
+	}
+	if m.Score < 0.1 {
+		t.Errorf("expected non-trivial score, got %.4f", m.Score)
 	}
 	hasMerge := false
 	for _, c := range m.Corrections {
@@ -139,18 +144,24 @@ func TestMetricDepCompleteness_Dangling(t *testing.T) {
 // ---- MVP Path Diversity ----
 
 func TestMetricMVPDiversity_Diverse(t *testing.T) {
+	// Cross-coordinate diversity is weighted 0.7, within-coord 0.3.
+	// Two coords with disjoint paths should score high.
 	doc := &RequirementsDoc{
 		Coordinates: []CoordinateRequirement{
 			{Name: "a", Items: []RequirementItem{
 				{ID: "1", MVPPath: []string{"x", "y", "z"}},
+			}},
+			{Name: "b", Items: []RequirementItem{
 				{ID: "2", MVPPath: []string{"a", "b", "c"}},
 			}},
 		},
 	}
 	cc := DefaultCongruenceConfig()
 	m := metricMVPPathDiversity(doc, cc)
+	// cross-coord Jaccard distance = 1.0 (disjoint), combined = 1.0*0.7 = 0.7
+	// score = 0.7/0.50 → clamped to 1.0
 	if m.Score < 0.9 {
-		t.Errorf("expected high score for diverse paths, got %.4f", m.Score)
+		t.Errorf("expected high score for cross-coord diverse paths, got %.4f", m.Score)
 	}
 }
 
@@ -240,14 +251,28 @@ func TestMetricItemSpecificity_Hollow(t *testing.T) {
 // ---- Tensor Population ----
 
 func TestMetricTensorPop_Ok(t *testing.T) {
+	// 8×8×25 = 1600 cells. 48 nonzeros = 3% density = target.
+	doc := &RequirementsDoc{
+		Metadata:   RequirementsMetadata{TensorDimensions: [3]int{8, 8, 25}},
+		Provenance: ProvenanceSummary{TensorNonzeros: 48},
+	}
+	cc := DefaultCongruenceConfig()
+	m := metricTensorPopulation(doc, cc)
+	if m.Score < 0.95 {
+		t.Errorf("expected score≈1.0 at target density, got %.4f", m.Score)
+	}
+}
+
+func TestMetricTensorPop_BelowTarget(t *testing.T) {
+	// 8×8×25 = 1600 cells. 24 nonzeros = 1.5% density = half target.
 	doc := &RequirementsDoc{
 		Metadata:   RequirementsMetadata{TensorDimensions: [3]int{8, 8, 25}},
 		Provenance: ProvenanceSummary{TensorNonzeros: 24},
 	}
 	cc := DefaultCongruenceConfig()
 	m := metricTensorPopulation(doc, cc)
-	if m.Score != 1.0 {
-		t.Errorf("expected score=1.0, got %.4f", m.Score)
+	if m.Score < 0.3 || m.Score > 0.7 {
+		t.Errorf("expected score≈0.5 at half target density, got %.4f", m.Score)
 	}
 }
 
@@ -341,8 +366,8 @@ func TestEvaluateCongruence_Healthy(t *testing.T) {
 	if report.Overall < 0.5 {
 		t.Errorf("expected decent overall score for healthy doc, got %.4f", report.Overall)
 	}
-	if len(report.Metrics) != 7 {
-		t.Errorf("expected 7 metrics, got %d", len(report.Metrics))
+	if len(report.Metrics) != 8 {
+		t.Errorf("expected 8 metrics, got %d", len(report.Metrics))
 	}
 }
 

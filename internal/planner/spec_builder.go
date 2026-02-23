@@ -39,11 +39,14 @@ type PlanConfig struct {
 	GraphDampingDensityFactor float64 // damping modulation from graph density (default: 0.4)
 	MassSVMultiplier          float64 // mass from singular value spectrum (default: 2.0)
 	DampingEntropyMultiplier  float64 // damping from service entropy (default: 3.0)
-	MergeEmptyCoords          bool    // merge empty coordinates into neighbors (default: false)
+	MergeEmptyCoords          bool    // merge empty coordinates into neighbors (default: true)
 	AllowSharedPrereqs        bool    // render cross-coord dependencies (default: false)
 
 	// Structured use-case-first extraction (default: disabled)
 	StructuredExtraction StructuredExtractionConfig
+
+	// Data-driven verb/object basis discovery (default: disabled)
+	BasisDiscovery BasisDiscoveryConfig
 }
 
 // DefaultPlanConfig returns sensible defaults.
@@ -66,6 +69,7 @@ func DefaultPlanConfig() PlanConfig {
 		GraphDampingDensityFactor: 0.4,
 		MassSVMultiplier:          2.0,
 		DampingEntropyMultiplier:  3.0,
+		MergeEmptyCoords:          true,
 	}
 }
 
@@ -114,6 +118,9 @@ type PlanResult struct {
 	FeatureRegistry        *FeatureRegistry                      `json:"-"`
 	CoordinateFeatures     map[string]*CoordinateFeatures        `json:"-"`
 	FeatureGraphs          map[string]*FeatureGraph              `json:"-"`
+	DiscoveredBasis        *DiscoveredBasis                      `json:"-"`
+	QualityReport          *QualityReport                        `json:"-"`
+	Triples                *TripleSet                            `json:"-"`
 }
 
 // BuildProblemSpec assembles a ProblemSpec from DAG analysis, scores, and optional Tucker decomposition.
@@ -681,6 +688,7 @@ func runPipelineFromTriples(triples *TripleSet, config PlanConfig, metadata map[
 	// Step 7: Build ProblemSpec
 	result := BuildProblemSpec(dag, scores, tucker, triples, config, metadata)
 	result.Tensor = tensor
+	result.Triples = triples
 	result.RankAnalysis = rankAnalysis
 	if metadata != nil {
 		result.UseCaseMetadata = metadata
@@ -729,7 +737,12 @@ func runEnrichedPipelineFromTriples(triples *TripleSet, services []MissionServic
 
 	// Step 4: Soft compress triples using embeddings
 	verbs := NewPrecomputedVerbEmbeddings()
-	objects := NewNgramObjectSimilarity(3, corpus)
+	var objects ObjectSimilarity
+	if config.BasisDiscovery.UseTFIDFObjects {
+		objects = NewTFIDFObjectSimilarity(corpus, modulated.Objects)
+	} else {
+		objects = NewNgramObjectSimilarity(3, corpus)
+	}
 	compressed := CompressTriplesSoft(modulated, verbs, objects)
 
 	if len(compressed.Triples) == 0 {
@@ -764,7 +777,128 @@ func runEnrichedPipelineFromTriples(triples *TripleSet, services []MissionServic
 	// Step 8: Build ProblemSpec
 	result := BuildProblemSpec(dag, scores, tucker, triples, config, metadata)
 	result.Tensor = tensor
+	result.Triples = triples
 	result.RankAnalysis = rankAnalysis
+	if metadata != nil {
+		result.UseCaseMetadata = metadata
+	}
+	return result
+}
+
+// runDiscoveryPipelineFromTriples uses data-driven verb/object basis discovery
+// instead of hardcoded canonicalization. Spectral clustering on the similarity
+// matrices determines natural verb/object clusters, yielding more action dimensions
+// for Tucker HOSVD and better coordinate coverage.
+func runDiscoveryPipelineFromTriples(triples *TripleSet, services []MissionService, lens string, config PlanConfig, metadata map[string]*UseCaseMeta) *PlanResult {
+	cfg := config.BasisDiscovery
+	if !cfg.Enabled {
+		return runEnrichedPipelineFromTriples(triples, services, lens, config, metadata)
+	}
+
+	// Set enrichment defaults
+	eCfg := config.Enrichment
+	if eCfg.TFIDFAlpha == 0 {
+		eCfg.TFIDFAlpha = 0.3
+	}
+	if eCfg.VerbMinSim == 0 {
+		eCfg.VerbMinSim = 0.6
+	}
+	if eCfg.ObjectMinSim == 0 {
+		eCfg.ObjectMinSim = 0.5
+	}
+	if eCfg.AggregationDecay == 0 {
+		eCfg.AggregationDecay = 0.7
+	}
+
+	// Step 1: Build TF-IDF corpus from mission services
+	corpus := BuildCorpus(services, lens)
+
+	// Step 2: Modulate triple confidences with TF-IDF
+	modulated := &TripleSet{
+		Triples: make([]Triple, len(triples.Triples)),
+	}
+	copy(modulated.Triples, triples.Triples)
+	for i := range modulated.Triples {
+		modulated.Triples[i].Confidence = corpus.ModulateConfidence(&modulated.Triples[i], eCfg.TFIDFAlpha)
+	}
+	modulated.computeDimensions()
+
+	// Step 3: Build flow DAG
+	dag := BuildFlowDAG(modulated)
+
+	// Step 4: Discover natural verb basis via spectral clustering.
+	// Verbs always use semantic embeddings (PrecomputedVerbEmbeddings).
+	// Objects use TF-IDF cosine when UseTFIDFObjects is enabled (produces
+	// natural eigenvalue gaps), otherwise n-gram Jaccard as fallback.
+	verbs := NewPrecomputedVerbEmbeddings()
+	var objects ObjectSimilarity
+	if cfg.UseTFIDFObjects {
+		objects = NewTFIDFObjectSimilarity(corpus, modulated.Objects)
+	} else {
+		objects = NewNgramObjectSimilarity(3, corpus)
+	}
+
+	verbBasis := DiscoverVerbBasis(modulated.Actions, verbs, cfg)
+	objBasis := DiscoverObjectBasis(modulated.Objects, objects, cfg)
+
+	// Merge into a single DiscoveredBasis — include object spectrum
+	// for diagnostics but only apply verb clusters to compression
+	// when object spectrum is sufficiently structured.
+	basis := &DiscoveredBasis{
+		VerbClusters:       verbBasis.VerbClusters,
+		VerbRank:           verbBasis.VerbRank,
+		VerbMethod:         verbBasis.VerbMethod,
+		VerbSpectrum:       verbBasis.VerbSpectrum,
+		VerbExplainedVar:   verbBasis.VerbExplainedVar,
+		ObjectSpectrum:     objBasis.ObjectSpectrum,
+		ObjectRank:         objBasis.ObjectRank,
+		ObjectMethod:       objBasis.ObjectMethod,
+		ObjectExplainedVar: objBasis.ObjectExplainedVar,
+	}
+
+	// Only apply object clustering when spectrum shows clear structure
+	// (first eigenvalue > 1.5× second = dominant cluster exists).
+	if len(objBasis.ObjectSpectrum) >= 2 && objBasis.ObjectSpectrum[0] > 1.5*objBasis.ObjectSpectrum[1] {
+		basis.ObjectClusters = objBasis.ObjectClusters
+	}
+
+	// Step 5: Compress triples using discovered clusters
+	compressed := CompressTriplesByDiscovery(modulated, basis)
+
+	if len(compressed.Triples) == 0 {
+		return runEnrichedPipelineFromTriples(triples, services, lens, config, metadata)
+	}
+
+	// Step 6: Build enriched tensor
+	tensor := BuildEnrichedTensor(compressed, eCfg)
+
+	// Step 7: Rank selection + Tucker decomposition
+	var tucker *TuckerResult
+	var rankAnalysis *RankAnalysis
+	if config.RankOverride != nil {
+		rankAnalysis = &RankAnalysis{Ranks: *config.RankOverride}
+		tucker, _ = tensor.DecomposeWithRanks(*config.RankOverride)
+		if spectrum := SelectRanksOrSkip(tensor); spectrum != nil {
+			rankAnalysis.Spectra = spectrum.Spectra
+			rankAnalysis.Methods = spectrum.Methods
+		}
+	} else if ra := SelectRanksOrSkip(tensor); ra != nil {
+		rankAnalysis = ra
+		tucker, _ = tensor.DecomposeWithRanks(ra.Ranks)
+	}
+	if tucker == nil {
+		tucker = tensor.DecomposeOrSkip()
+	}
+
+	// Step 8: Score nodes
+	scores := ScoreNodes(dag)
+
+	// Step 9: Build ProblemSpec
+	result := BuildProblemSpec(dag, scores, tucker, triples, config, metadata)
+	result.Tensor = tensor
+	result.Triples = triples
+	result.RankAnalysis = rankAnalysis
+	result.DiscoveredBasis = basis
 	if metadata != nil {
 		result.UseCaseMetadata = metadata
 	}
@@ -787,16 +921,38 @@ func RunPipeline(text string, config PlanConfig) *PlanResult {
 // and scores features against each coordinate for transactable report output.
 // When config.Enrichment.Enabled is true, uses TF-IDF + embedding enrichment.
 func RunMissionPipeline(services []MissionService, lens string, config PlanConfig) *PlanResult {
-	var triples *TripleSet
-	var metadata map[string]*UseCaseMeta
+	// Regex triples provide baseline extraction from prose.
+	// When structured extraction is enabled, typed triples from
+	// mission.js fields (CLI, API, webhooks, features, use cases)
+	// are merged in via MergeTripleSets — giving Tucker cross-service
+	// action overlap for richer coordinate decomposition.
+	regexTriples, metadata := MissionToTriples(services, lens)
+	triples := regexTriples
+
 	if config.StructuredExtraction.Enabled {
-		triples, metadata = MissionToTriplesStructured(services, lens, config.StructuredExtraction)
-	} else {
-		triples, metadata = MissionToTriples(services, lens)
+		structTriples, structMeta := ExtractStructuredTriples(services, lens, config.StructuredExtraction)
+		if structMeta != nil {
+			for k, v := range structMeta {
+				metadata[k] = v
+			}
+		}
+		if structTriples != nil && len(structTriples.Triples) > 0 {
+			// Use selective merge to avoid homogenizing service action profiles.
+			// Only structured triples with novel (canon_verb, service) pairs are merged.
+			triples = MergeSelectiveStructured(regexTriples, structTriples)
+		}
 	}
 
 	var result *PlanResult
-	if config.Enrichment.Enabled {
+	if config.BasisDiscovery.Enabled {
+		// Basis discovery uses regex-only triples for the tensor pipeline.
+		// Structured triples homogenize service action profiles (every service
+		// gets cli/api/webhook triples with identical verb distributions),
+		// which collapses Tucker HOSVD to 1-2 coordinates. Regex triples
+		// preserve differentiated verb profiles per service.
+		// Structured metadata is still passed through for feature enrichment.
+		result = runDiscoveryPipelineFromTriples(regexTriples, services, lens, config, metadata)
+	} else if config.Enrichment.Enabled {
 		result = runEnrichedPipelineFromTriples(triples, services, lens, config, metadata)
 	} else {
 		result = runPipelineFromTriples(triples, config, metadata)
@@ -828,15 +984,16 @@ func RunMissionPipeline(services []MissionService, lens string, config PlanConfi
 		// Pass 4: Deduplicate names
 		DeduplicateCoordinateNames(coordFeatures)
 
-		// Pass 4.5: Merge empty coordinates (opt-in)
+		// Pass 4.5: Merge empty coordinates into nearest neighbor
 		if config.MergeEmptyCoords {
 			result.DiscoveredCoordinates = mergeEmptyCoordinates(result.DiscoveredCoordinates, coordFeatures)
-			// Update Coordinates to match
+			// Update Coordinates and ProblemSpec to match
 			newCoords := make([]CoordinateSpec, 0, len(result.DiscoveredCoordinates))
 			for _, dc := range result.DiscoveredCoordinates {
 				newCoords = append(newCoords, dc.CoordinateSpec)
 			}
 			result.Coordinates = newCoords
+			result.ProblemSpec["coordinates"] = coordsToMaps(result.Coordinates)
 		}
 
 		// Pass 5: Build feature graphs and modulate mass/damping

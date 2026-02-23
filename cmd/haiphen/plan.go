@@ -49,7 +49,9 @@ func cmdPlanExtract(cfg *config.Config, st store.Store) *cobra.Command {
 		lens           string // "tech" (default) or "finance"
 		enrichment     bool
 		structured     bool
+		basisDiscovery bool
 		congruenceLoop int
+		qualityMetrics bool
 	)
 
 	cmd := &cobra.Command{
@@ -92,6 +94,20 @@ compatible with the Lagrangian solver.`,
 			if structured {
 				planCfg.StructuredExtraction = planner.DefaultStructuredExtractionConfig()
 				planCfg.StructuredExtraction.Enabled = true
+			}
+
+			// Data-driven basis discovery (implies enrichment + structured)
+			if basisDiscovery {
+				planCfg.BasisDiscovery = planner.DefaultBasisDiscoveryConfig()
+				planCfg.BasisDiscovery.Enabled = true
+				if !planCfg.Enrichment.Enabled {
+					planCfg.Enrichment = planner.DefaultEnrichmentConfig()
+					planCfg.Enrichment.Enabled = true
+				}
+				if !planCfg.StructuredExtraction.Enabled {
+					planCfg.StructuredExtraction = planner.DefaultStructuredExtractionConfig()
+					planCfg.StructuredExtraction.Enabled = true
+				}
 			}
 
 			var result *planner.PlanResult
@@ -193,6 +209,16 @@ compatible with the Lagrangian solver.`,
 				}
 			}
 
+			// Write use case metadata sidecar if available
+			if outputFile != "" && result.UseCaseMetadata != nil && len(result.UseCaseMetadata) > 0 {
+				metaFile := strings.TrimSuffix(outputFile, filepath.Ext(outputFile)) + "_metadata.json"
+				if metaData, mErr := json.MarshalIndent(result.UseCaseMetadata, "", "  "); mErr == nil {
+					if wErr := os.WriteFile(metaFile, metaData, 0644); wErr == nil {
+						fmt.Fprintf(os.Stderr, "Use case metadata written to %s\n", metaFile)
+					}
+				}
+			}
+
 			// Write graph metrics sidecar if available
 			if outputFile != "" && result.FeatureGraphs != nil && len(result.FeatureGraphs) > 0 {
 				graphFile := strings.TrimSuffix(outputFile, filepath.Ext(outputFile)) + "_graph.json"
@@ -200,6 +226,47 @@ compatible with the Lagrangian solver.`,
 				if gData, gErr := json.MarshalIndent(graphData, "", "  "); gErr == nil {
 					if wErr := os.WriteFile(graphFile, gData, 0644); wErr == nil {
 						fmt.Fprintf(os.Stderr, "Graph metrics written to %s\n", graphFile)
+					}
+				}
+			}
+
+			// Write basis discovery sidecar if available
+			if outputFile != "" && result.DiscoveredBasis != nil {
+				basisFile := strings.TrimSuffix(outputFile, filepath.Ext(outputFile)) + "_basis.json"
+				if basisData, bErr := json.MarshalIndent(result.DiscoveredBasis, "", "  "); bErr == nil {
+					if wErr := os.WriteFile(basisFile, basisData, 0644); wErr == nil {
+						fmt.Fprintf(os.Stderr, "Basis discovery written to %s (%d verb clusters, %d object clusters)\n",
+							basisFile, len(result.DiscoveredBasis.VerbClusters), len(result.DiscoveredBasis.ObjectClusters))
+					}
+				}
+			}
+
+			// Write quality metrics sidecar if requested
+			if outputFile != "" && qualityMetrics && result.Tensor != nil {
+				var spectra *planner.SpectrumResult
+				if result.RankAnalysis != nil && result.RankAnalysis.Spectra != nil {
+					spectra = &planner.SpectrumResult{SingularValues: result.RankAnalysis.Spectra}
+				}
+				var tucker *planner.TuckerResult
+				// Try to get Tucker result for reconstruction
+				if result.Tensor != nil && result.RankAnalysis != nil {
+					tucker, _ = result.Tensor.DecomposeWithRanks(result.RankAnalysis.Ranks)
+				}
+
+				var verbEmb planner.VerbEmbedding = planner.NewPrecomputedVerbEmbeddings()
+				var objSim planner.ObjectSimilarity = planner.NewNgramObjectSimilarity(3, nil)
+
+				qr := planner.ComputeQualityMetrics(result.Tensor, tucker, result.Triples, result.DiscoveredBasis, verbEmb, objSim, spectra)
+				result.QualityReport = qr
+
+				qualFile := strings.TrimSuffix(outputFile, filepath.Ext(outputFile)) + "_quality.json"
+				if qData, qErr := json.MarshalIndent(qr, "", "  "); qErr == nil {
+					if wErr := os.WriteFile(qualFile, qData, 0644); wErr == nil {
+						fmt.Fprintf(os.Stderr, "Quality metrics written to %s\n", qualFile)
+						fmt.Fprintf(os.Stderr, "  Reconstruction error: %.4f\n", qr.ReconstructionError)
+						fmt.Fprintf(os.Stderr, "  Triple diversity:     %.4f\n", qr.TripleDiversity)
+						fmt.Fprintf(os.Stderr, "  Effective rank:       %.4f\n", qr.EffectiveRank)
+						fmt.Fprintf(os.Stderr, "  Tensor density:       %.4f\n", qr.TensorDensity)
 					}
 				}
 			}
@@ -272,7 +339,9 @@ compatible with the Lagrangian solver.`,
 	cmd.Flags().StringVar(&lens, "lens", "tech", "Lens for mission format: tech or finance")
 	cmd.Flags().BoolVar(&enrichment, "enrichment", false, "Enable TF-IDF + embedding enrichment pipeline")
 	cmd.Flags().BoolVar(&structured, "structured", false, "Enable structured use-case-first extraction (bypasses regex for typed mission.js fields)")
+	cmd.Flags().BoolVar(&basisDiscovery, "basis-discovery", false, "Enable data-driven verb/object basis discovery (implies --enrichment --structured)")
 	cmd.Flags().IntVar(&congruenceLoop, "congruence-loop", 0, "Run congruence correction loop for N iterations (0=disabled)")
+	cmd.Flags().BoolVar(&qualityMetrics, "quality-metrics", false, "Compute and write quality metrics sidecar (_quality.json)")
 	return cmd
 }
 
@@ -720,6 +789,16 @@ func loadPlanResultFromSpec(specFile string, specData []byte) (*planner.PlanResu
 		if coordFeatures != nil {
 			result.CoordinateFeatures = coordFeatures
 			fmt.Fprintf(os.Stderr, "Loaded features from %s\n", featuresFile)
+		}
+	}
+
+	// Load use case metadata sidecar
+	metaFile := basePath + "_metadata.json"
+	if metaData, err := os.ReadFile(metaFile); err == nil {
+		var ucMeta map[string]*planner.UseCaseMeta
+		if jErr := json.Unmarshal(metaData, &ucMeta); jErr == nil && len(ucMeta) > 0 {
+			result.UseCaseMetadata = ucMeta
+			fmt.Fprintf(os.Stderr, "Loaded use case metadata from %s (%d entries)\n", metaFile, len(ucMeta))
 		}
 	}
 
@@ -1746,6 +1825,23 @@ For each failing metric, suggests parameter corrections with priority ordering.`
 
 				if asJSON || outputFile == "" {
 					fmt.Println(string(reportJSON))
+				}
+			}
+
+			// Load and display basis discovery sidecar if present
+			basisFile := strings.TrimSuffix(specFile, filepath.Ext(specFile)) + "_basis.json"
+			if basisData, bErr := os.ReadFile(basisFile); bErr == nil {
+				var basis planner.DiscoveredBasis
+				if jErr := json.Unmarshal(basisData, &basis); jErr == nil {
+					fmt.Fprintf(os.Stderr, "\nBasis Discovery:\n")
+					fmt.Fprintf(os.Stderr, "  Verb clusters:   %d (method=%s, explained=%.1f%%)\n",
+						basis.VerbRank, basis.VerbMethod, basis.VerbExplainedVar*100)
+					for _, vc := range basis.VerbClusters {
+						fmt.Fprintf(os.Stderr, "    %-12s  ev=%.3f  members=%s\n",
+							vc.Centroid, vc.Eigenvalue, strings.Join(vc.Members, ", "))
+					}
+					fmt.Fprintf(os.Stderr, "  Object clusters: %d (method=%s, explained=%.1f%%)\n",
+						basis.ObjectRank, basis.ObjectMethod, basis.ObjectExplainedVar*100)
 				}
 			}
 

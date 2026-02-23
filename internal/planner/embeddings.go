@@ -124,14 +124,16 @@ var verbVectors = map[string][]float64{
 // canonVerbs lists the 6 canonical verb categories.
 var canonVerbs = []string{"acquire", "transform", "enrich", "aggregate", "persist", "deliver"}
 
-// canonMembers maps each canonical verb to its member verbs (from verbCanon map).
+// canonMembers maps each canonical verb to its member verbs that have embedding vectors.
+// Used for computing canonical centroids. Verbs without vectors are handled
+// by the hard-map fallback in CompressTriplesSoft.
 var canonMembers = map[string][]string{
-	"acquire":   {"extract", "fetch", "ingest", "load", "collect", "detect"},
-	"transform": {"analyze", "compute", "score", "evaluate", "correlate"},
-	"enrich":    {"enrich", "map"},
-	"aggregate": {"aggregate"},
-	"persist":   {"store"},
-	"deliver":   {"deliver", "generate"},
+	"acquire":   {"extract", "fetch", "ingest", "load", "collect", "detect", "capture", "scan", "pull", "receive", "retrieve", "scrape", "read"},
+	"transform": {"analyze", "compute", "score", "evaluate", "correlate", "assess", "classify", "validate", "process", "parse", "filter", "normalize"},
+	"enrich":    {"enrich", "map", "annotate", "augment", "label", "tag"},
+	"aggregate": {"aggregate", "combine", "merge", "join", "consolidate", "sum", "accumulate"},
+	"persist":   {"store", "save", "write", "persist", "cache", "archive", "log", "record", "export"},
+	"deliver":   {"deliver", "generate", "emit", "deploy", "report", "send", "publish", "notify", "dispatch", "serve", "stream"},
 }
 
 // NewPrecomputedVerbEmbeddings initializes the verb embedding lookup.
