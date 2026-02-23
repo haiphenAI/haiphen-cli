@@ -424,47 +424,43 @@ func renderRSSItems(items []rssItem) {
 	}
 }
 
-// fetchAndRenderMultiDay is a fallback that fetches each day's data individually.
+// fetchAndRenderMultiDay is a fallback that fetches each day's data from the dates endpoint.
 func fetchAndRenderMultiDay(ctx context.Context, cfg *config.Config, token string, asJSON bool, limit int) error {
-	// Fetch available dates
 	datesData, err := util.ServiceGet(ctx, cfg.APIOrigin, "/v1/trades/dates", "")
 	if err != nil {
 		return fmt.Errorf("fetch dates: %w", err)
 	}
 
+	type dateItem struct {
+		Date     string `json:"date"`
+		Headline string `json:"headline"`
+	}
 	var datesResp struct {
-		Dates []string `json:"dates"`
+		Items []dateItem `json:"items"`
 	}
 	if err := json.Unmarshal(datesData, &datesResp); err != nil {
 		return fmt.Errorf("parse dates: %w", err)
 	}
 
-	dates := datesResp.Dates
-	if limit > 0 && len(dates) > limit {
-		dates = dates[:limit]
+	items := datesResp.Items
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
 	}
 
 	if asJSON {
-		type dayEntry struct {
-			Date string `json:"date"`
-		}
-		entries := make([]dayEntry, len(dates))
-		for i, d := range dates {
-			entries[i] = dayEntry{Date: d}
-		}
-		out, _ := json.MarshalIndent(entries, "", "  ")
+		out, _ := json.MarshalIndent(items, "", "  ")
 		fmt.Println(string(out))
 		return nil
 	}
 
-	fmt.Println("Haiphen Trading Metrics — Recent Dates")
-	fmt.Println(strings.Repeat("-", 50))
+	fmt.Println("Haiphen Trading Metrics — 7 Day Feed")
+	fmt.Println(strings.Repeat("-", 60))
 	fmt.Println()
-	for _, d := range dates {
-		fmt.Printf("  %s\n", d)
+	for _, item := range items {
+		fmt.Printf("  %s  %s\n", item.Date, item.Headline)
 	}
-	if len(dates) > 0 {
-		fmt.Printf("\n%d days\n", len(dates))
+	if len(items) > 0 {
+		fmt.Printf("\n%d days\n", len(items))
 	}
 	return nil
 }
