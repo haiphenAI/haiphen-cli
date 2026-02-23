@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"strings"
@@ -305,8 +307,166 @@ func cmdTrades(cfg *config.Config, st store.Store) *cobra.Command {
 	}
 	dates.Flags().BoolVar(&datesJSON, "json", false, "Output as JSON")
 
-	cmd.AddCommand(latest, dates)
+	cmd.AddCommand(latest, dates, cmdTradesRSS(cfg, st))
 	return cmd
+}
+
+// ---- trades rss ----
+
+func cmdTradesRSS(cfg *config.Config, st store.Store) *cobra.Command {
+	var (
+		asJSON bool
+		limit  int
+	)
+
+	cmd := &cobra.Command{
+		Use:         "rss",
+		Short:       "Display the RSS trading metrics feed",
+		Annotations: map[string]string{"tier": "free"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, _ := requireToken(st) // optional, endpoint may use API key
+
+			data, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin, "/v1/rss/daily", token)
+			if err != nil {
+				// RSS endpoint uses API key auth; fall back to fetching multiple dates
+				return fetchAndRenderMultiDay(cmd.Context(), cfg, token, asJSON, limit)
+			}
+
+			// data is XML; parse it
+			if asJSON {
+				items := parseRSSToJSON(data)
+				if limit > 0 && len(items) > limit {
+					items = items[:limit]
+				}
+				out, _ := json.MarshalIndent(items, "", "  ")
+				fmt.Println(string(out))
+				return nil
+			}
+
+			items := parseRSSToJSON(data)
+			if limit > 0 && len(items) > limit {
+				items = items[:limit]
+			}
+			renderRSSItems(items)
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
+	cmd.Flags().IntVar(&limit, "limit", 7, "Maximum number of days to show")
+	return cmd
+}
+
+type rssItem struct {
+	Date    string `json:"date"`
+	Title   string `json:"title"`
+	PubDate string `json:"pub_date"`
+	KPIs    []struct {
+		KPI   string `json:"kpi"`
+		Value string `json:"value"`
+	} `json:"kpis,omitempty"`
+}
+
+func parseRSSToJSON(data []byte) []rssItem {
+	// Simple XML parsing for RSS items
+	type xmlItem struct {
+		Title       string `xml:"title"`
+		PubDate     string `xml:"pubDate"`
+		GUID        string `xml:"guid"`
+		Description string `xml:"description"`
+	}
+	type xmlChannel struct {
+		Title string    `xml:"title"`
+		Items []xmlItem `xml:"item"`
+	}
+	type xmlRSS struct {
+		Channel xmlChannel `xml:"channel"`
+	}
+
+	var rss xmlRSS
+	if err := xml.Unmarshal(data, &rss); err != nil {
+		return nil
+	}
+
+	var items []rssItem
+	for _, xi := range rss.Channel.Items {
+		// Extract date from GUID like "haiphen-metrics:2026-02-23"
+		date := ""
+		if parts := strings.SplitN(xi.GUID, ":", 2); len(parts) == 2 {
+			date = parts[1]
+		}
+		items = append(items, rssItem{
+			Date:    date,
+			Title:   xi.Title,
+			PubDate: xi.PubDate,
+		})
+	}
+	return items
+}
+
+func renderRSSItems(items []rssItem) {
+	fmt.Println("Haiphen Trading Metrics — RSS Feed")
+	fmt.Println(strings.Repeat("-", 50))
+	fmt.Println()
+
+	for _, item := range items {
+		date := item.Date
+		if date == "" {
+			date = item.PubDate
+		}
+		fmt.Printf("  %s  %s\n", date, item.Title)
+	}
+
+	if len(items) > 0 {
+		fmt.Printf("\n%d items\n", len(items))
+	} else {
+		fmt.Println("  No items available")
+	}
+}
+
+// fetchAndRenderMultiDay is a fallback that fetches each day's data individually.
+func fetchAndRenderMultiDay(ctx context.Context, cfg *config.Config, token string, asJSON bool, limit int) error {
+	// Fetch available dates
+	datesData, err := util.ServiceGet(ctx, cfg.APIOrigin, "/v1/trades/dates", "")
+	if err != nil {
+		return fmt.Errorf("fetch dates: %w", err)
+	}
+
+	var datesResp struct {
+		Dates []string `json:"dates"`
+	}
+	if err := json.Unmarshal(datesData, &datesResp); err != nil {
+		return fmt.Errorf("parse dates: %w", err)
+	}
+
+	dates := datesResp.Dates
+	if limit > 0 && len(dates) > limit {
+		dates = dates[:limit]
+	}
+
+	if asJSON {
+		type dayEntry struct {
+			Date string `json:"date"`
+		}
+		entries := make([]dayEntry, len(dates))
+		for i, d := range dates {
+			entries[i] = dayEntry{Date: d}
+		}
+		out, _ := json.MarshalIndent(entries, "", "  ")
+		fmt.Println(string(out))
+		return nil
+	}
+
+	fmt.Println("Haiphen Trading Metrics — Recent Dates")
+	fmt.Println(strings.Repeat("-", 50))
+	fmt.Println()
+	for _, d := range dates {
+		fmt.Printf("  %s\n", d)
+	}
+	if len(dates) > 0 {
+		fmt.Printf("\n%d days\n", len(dates))
+	}
+	return nil
 }
 
 // ---- haiphen quota ----

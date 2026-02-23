@@ -34,6 +34,8 @@ func cmdSignal(cfg *config.Config, st store.Store) *cobra.Command {
 		cmdSignalDaemon(cfg, st),
 		cmdSignalStop(cfg),
 		cmdSignalStatus(cfg),
+		cmdSignalStream(cfg, st),
+		cmdSignalFeed(cfg, st),
 		cmdSignalAdd(cfg, st),
 		cmdSignalList(cfg),
 		cmdSignalRemove(cfg),
@@ -254,6 +256,152 @@ func cmdSignalStatus(cfg *config.Config) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// ---- signal stream ----
+
+func cmdSignalStream(cfg *config.Config, st store.Store) *cobra.Command {
+	var (
+		asJSON    bool
+		useSSE    bool
+		typeFilter string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "stream",
+		Short: "Watch the real-time signal feed (interactive)",
+		Long:  "Watch the real-time signal feed (interactive)\n\nConnects via WebSocket (or SSE with --sse) and displays events as they arrive.\nCtrl+C to disconnect.\n\nRequires: Pro plan or higher\nUpgrade: https://haiphen.io/#pricing",
+		Annotations: map[string]string{"tier": "pro"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireToken(st)
+			if err != nil {
+				return err
+			}
+
+			// Parse type filter
+			var allowedTypes map[string]bool
+			if typeFilter != "" {
+				allowedTypes = make(map[string]bool)
+				for _, t := range strings.Split(typeFilter, ",") {
+					allowedTypes[strings.TrimSpace(t)] = true
+				}
+			}
+
+			ctx, cancel := context.WithCancel(cmd.Context())
+			defer cancel()
+
+			// Handle Ctrl+C gracefully
+			sigCh := make(chan os.Signal, 1)
+			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+			var eventCount int
+			go func() {
+				<-sigCh
+				cancel()
+			}()
+
+			handler := func(msgType string, raw []byte) {
+				// Apply type filter
+				if allowedTypes != nil && !allowedTypes[msgType] {
+					return
+				}
+				eventCount++
+				if asJSON {
+					sig.RenderJSONL(raw)
+				} else {
+					sig.RenderInteractive(raw)
+				}
+			}
+
+			if useSSE {
+				if !asJSON {
+					fmt.Printf("%s Connecting to signal feed (SSE)...\n", tui.C(tui.Cyan, "→"))
+				}
+				err = sig.ConnectSSE(ctx, cfg.APIOrigin, token, func(eventType string, data []byte) {
+					// SSE data is the raw JSON payload
+					var envelope struct {
+						Type string `json:"type"`
+					}
+					if json.Unmarshal(data, &envelope) == nil {
+						handler(envelope.Type, data)
+					} else {
+						handler(eventType, data)
+					}
+				})
+			} else {
+				if !asJSON {
+					fmt.Printf("%s Connecting to signal feed (WebSocket)...\n", tui.C(tui.Cyan, "→"))
+				}
+				err = sig.ConnectAndStream(ctx, cfg.APIOrigin, token, handler)
+			}
+
+			if !asJSON {
+				fmt.Printf("\n%s Disconnected (%d events received)\n", tui.C(tui.Green, "✓"), eventCount)
+			}
+
+			return err
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSONL (one JSON object per line)")
+	cmd.Flags().BoolVar(&useSSE, "sse", false, "Use SSE endpoint instead of WebSocket")
+	cmd.Flags().StringVar(&typeFilter, "type", "", "Filter by message type (comma-separated, e.g. heartbeat,snapshot)")
+	return cmd
+}
+
+// ---- signal feed ----
+
+func cmdSignalFeed(cfg *config.Config, st store.Store) *cobra.Command {
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "feed",
+		Short: "Show latest signal feed snapshot (one-shot)",
+		Long:  "Fetch the current trades snapshot and display KPIs.\nLike 'trades latest' but includes streaming metadata.",
+		Annotations: map[string]string{"tier": "free"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, _ := requireToken(st) // optional for free endpoint
+
+			data, err := util.ServiceGet(cmd.Context(), cfg.APIOrigin, "/v1/trades/latest", token)
+			if err != nil {
+				return err
+			}
+
+			if asJSON {
+				printJSON(data)
+				return nil
+			}
+
+			var out struct {
+				Date      string `json:"date"`
+				UpdatedAt string `json:"updated_at"`
+				Rows      []struct {
+					KPI   string `json:"kpi"`
+					Value string `json:"value"`
+				} `json:"rows"`
+			}
+			if err := json.Unmarshal(data, &out); err != nil {
+				printJSON(data)
+				return nil
+			}
+
+			fmt.Printf("Date: %s\n", out.Date)
+			if out.UpdatedAt != "" {
+				fmt.Printf("Updated: %s\n", out.UpdatedAt)
+			}
+			fmt.Println()
+
+			for _, r := range out.Rows {
+				fmt.Printf("  %-40s %s\n", r.KPI, r.Value)
+			}
+
+			fmt.Printf("\n%d KPIs\n", len(out.Rows))
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output as JSON")
+	return cmd
 }
 
 // ---- signal add ----

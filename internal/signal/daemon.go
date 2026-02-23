@@ -278,7 +278,100 @@ func connectAndListen(ctx context.Context, engine *Engine, dcfg DaemonConfig) er
 				"count": len(events),
 			})
 			engine.ProcessPositionEvents(ctx, events)
+		case "heartbeat":
+			LogJSON("debug", "heartbeat", nil)
+		case "metrics_update":
+			LogJSON("info", "metrics update received", map[string]interface{}{
+				"date": extractField(msg, "date"),
+			})
 		}
+	}
+}
+
+// extractField extracts a string field from a raw JSON message.
+func extractField(data []byte, key string) string {
+	var m map[string]interface{}
+	if json.Unmarshal(data, &m) == nil {
+		if v, ok := m[key]; ok {
+			if s, ok := v.(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// ConnectAndStream connects to the WebSocket signal feed and dispatches each
+// raw message through handler. It reconnects with exponential backoff until
+// ctx is cancelled. This is the reusable building block for both the daemon
+// and the interactive stream command.
+func ConnectAndStream(ctx context.Context, apiOrigin, token string, handler func(msgType string, raw []byte)) error {
+	backoff := time.Second
+	maxBackoff := 2 * time.Minute
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+
+		err := connectAndStream(ctx, apiOrigin, token, handler)
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		LogJSON("warn", "WebSocket disconnected", map[string]interface{}{
+			"error":   fmt.Sprintf("%v", err),
+			"backoff": backoff.String(),
+		})
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func connectAndStream(ctx context.Context, apiOrigin, token string, handler func(msgType string, raw []byte)) error {
+	wsURL := strings.Replace(apiOrigin, "https://", "wss://", 1)
+	wsURL = strings.Replace(wsURL, "http://", "ws://", 1)
+	wsURL = strings.TrimRight(wsURL, "/") + "/v1/signal/stream?token=" + token
+
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+
+	for {
+		select {
+		case <-ctx.Done():
+			conn.WriteMessage(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			return nil
+		default:
+		}
+
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+
+		var envelope struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(msg, &envelope); err != nil {
+			continue
+		}
+
+		handler(envelope.Type, msg)
 	}
 }
 
