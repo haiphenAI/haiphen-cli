@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -45,6 +46,13 @@ func DiscoverCoordinates(tucker *TuckerResult, triples *TripleSet, config PlanCo
 		svA0 = svA[0]
 	}
 
+	// Prefer Tucker-attached dimension names (from the compressed/normalized tensor)
+	// over the raw triple names, since UA/UO matrix indices correspond to the tensor.
+	actionNames := triples.Actions
+	if len(tucker.ActionNames) == len(tucker.UA) {
+		actionNames = tucker.ActionNames
+	}
+
 	var discovered []DiscoveredCoordinate
 
 	for j := 0; j < rankA; j++ {
@@ -54,17 +62,20 @@ func DiscoverCoordinates(tucker *TuckerResult, triples *TripleSet, config PlanCo
 		// Marginalize G for this action mode
 		svcModeWeights, objModeWeights := marginalizeG(tucker.G, j)
 
-		// Project latent-mode weights back to raw dimensions
+		// Project latent-mode weights back to raw dimensions (signed for storage/solver)
 		serviceWeights := projectToRawWeights(svcModeWeights, tucker.US)
 		objectWeights := projectToRawWeights(objModeWeights, tucker.UO)
 
-		// Name from coordinate labels or fallback
+		// Abs-projected weights for naming/display (magnitude-based ranking)
+		objectWeightsAbs := projectToRawWeightsAbs(objModeWeights, tucker.UO)
+
+		// Name from coordinate labels or multi-verb signed naming
 		name := ""
 		if j < len(tucker.CoordinateLabels) {
 			name = tucker.CoordinateLabels[j]
 		}
 		if name == "" {
-			name = topLoadings(actionLoadings, triples.Actions, 1)[0]
+			name = signedCoordName(actionLoadings, actionNames)
 		}
 
 		// Mass: importance from singular value spectrum
@@ -87,11 +98,11 @@ func DiscoverCoordinates(tucker *TuckerResult, triples *TripleSet, config PlanCo
 		damping := 2.0 + dampMult*entropyFromWeights(serviceWeights)
 		damping = clamp(damping, 1.0, 5.0)
 
-		// Tags: top 3 raw actions by loading
-		tags := topLoadings(actionLoadings, triples.Actions, 3)
+		// Tags: top 3 actions by loading (use tensor-aligned names)
+		tags := topLoadings(actionLoadings, actionNames, 3)
 
-		// Input/Output: classify top objects by role in triples
-		inputObjs, outputObjs := classifyObjects(objectWeights, triples, 3)
+		// Input/Output: classify top objects by role in triples (abs for display ranking)
+		inputObjs, outputObjs := classifyObjects(objectWeightsAbs, triples, 3)
 
 		coord := DiscoveredCoordinate{
 			CoordinateSpec: CoordinateSpec{
@@ -112,6 +123,9 @@ func DiscoverCoordinates(tucker *TuckerResult, triples *TripleSet, config PlanCo
 		}
 		discovered = append(discovered, coord)
 	}
+
+	// Deduplicate coordinate names (append top object if collision)
+	deduplicateCoordNames(discovered, triples)
 
 	// Assign source triples to coordinates based on combined service+action loading
 	assignSourceTriples(discovered, triples, tucker)
@@ -218,7 +232,25 @@ func marginalizeG(G [][][]float64, actionIdx int) (svcWeights, objWeights []floa
 // projectToRawWeights multiplies latent-mode weights back through a factor matrix
 // to get per-raw-dimension weights. U is (rawDim × latentDim), weights has length
 // latentDim. Result has length rawDim.
+//
+// Uses signed projection to preserve orthogonality of Tucker factor matrices.
 func projectToRawWeights(modeWeights []float64, U [][]float64) []float64 {
+	if len(U) == 0 || len(modeWeights) == 0 {
+		return nil
+	}
+	raw := make([]float64, len(U))
+	for i, row := range U {
+		for l := 0; l < len(row) && l < len(modeWeights); l++ {
+			raw[i] += row[l] * modeWeights[l]
+		}
+	}
+	return raw
+}
+
+// projectToRawWeightsAbs is the absolute-value variant of projectToRawWeights.
+// Use ONLY for display/naming/ranking contexts where we need magnitude-based
+// ordering rather than signed orthogonal projection.
+func projectToRawWeightsAbs(modeWeights []float64, U [][]float64) []float64 {
 	if len(U) == 0 || len(modeWeights) == 0 {
 		return nil
 	}
@@ -413,13 +445,23 @@ func projectDependencies(crossEdges []FlowEdge, tucker *TuckerResult, triples *T
 // buildDiscoveredCouplings computes synergy couplings between discovered
 // coordinates by measuring shared structure in the core tensor G.
 // coupling(j1,j2) = sum_{s,o} |G[s][j1][o] * G[s][j2][o]|
-func buildDiscoveredCouplings(discovered []DiscoveredCoordinate, tucker *TuckerResult) []CouplingSpec {
+// objectNames maps raw object indices to names (from triples.Objects).
+func buildDiscoveredCouplings(discovered []DiscoveredCoordinate, tucker *TuckerResult, objectNames ...[]string) []CouplingSpec {
 	if tucker == nil || len(tucker.G) == 0 || len(discovered) < 2 {
 		return nil
 	}
 
 	G := tucker.G
 	rankS := len(G)
+
+	// Prefer Tucker-attached object names (from the normalized/compressed tensor)
+	// over the variadic parameter (which may be raw unnormalized triple names).
+	var objNames []string
+	if len(tucker.ObjectNames) > 0 {
+		objNames = tucker.ObjectNames
+	} else if len(objectNames) > 0 {
+		objNames = objectNames[0]
+	}
 
 	var couplings []CouplingSpec
 
@@ -442,11 +484,53 @@ func buildDiscoveredCouplings(discovered []DiscoveredCoordinate, tucker *TuckerR
 			}
 
 			if strength > 0.1 {
+				// Collect shared objects: latent object indices where both modes have significant mass
+				var sharedObjs []string
+				if tucker.UO != nil {
+					objContrib := make(map[int]float64) // latent object index → product magnitude
+					for s := 0; s < rankS; s++ {
+						for o := 0; o < len(G[s][j1]) && o < len(G[s][j2]); o++ {
+							prod := math.Abs(G[s][j1][o] * G[s][j2][o])
+							if prod > 0.05 {
+								objContrib[o] += prod
+							}
+						}
+					}
+					// Map latent object indices back to raw object names via max |U_O[raw_o][o']|
+					seen := make(map[string]bool)
+					for latentO := range objContrib {
+						bestRawIdx := -1
+						bestVal := 0.0
+						for rawO, row := range tucker.UO {
+							if latentO < len(row) && math.Abs(row[latentO]) > bestVal {
+								bestVal = math.Abs(row[latentO])
+								bestRawIdx = rawO
+							}
+						}
+						if bestRawIdx >= 0 && bestVal > 0.1 {
+							name := fmt.Sprintf("obj_%d", bestRawIdx)
+							if bestRawIdx < len(objNames) {
+								name = objNames[bestRawIdx]
+							}
+							// Filter out low-quality object names (fragments, single stopwords)
+							if len(name) < 4 || isSharedObjectNoise(name) {
+								continue
+							}
+							if !seen[name] {
+								seen[name] = true
+								sharedObjs = append(sharedObjs, name)
+							}
+						}
+					}
+					sort.Strings(sharedObjs)
+				}
+
 				couplings = append(couplings, CouplingSpec{
-					Type:        "synergy",
-					Coordinates: []string{discovered[i].CoordinateSpec.Name, discovered[k].CoordinateSpec.Name},
-					Strength:    round4(clamp(strength*5.0, 1.0, 8.0)),
-					Description: "Tucker core tensor shared structure between latent modes",
+					Type:          "synergy",
+					Coordinates:   []string{discovered[i].CoordinateSpec.Name, discovered[k].CoordinateSpec.Name},
+					Strength:      round4(clamp(strength*5.0, 1.0, 8.0)),
+					Description:   "Tucker core tensor shared structure between latent modes",
+					SharedObjects: sharedObjs,
 				})
 			}
 		}
@@ -456,6 +540,95 @@ func buildDiscoveredCouplings(discovered []DiscoveredCoordinate, tucker *TuckerR
 		return couplings[i].Description < couplings[j].Description
 	})
 	return couplings
+}
+
+// isSharedObjectNoise returns true for object names that are too generic or
+// fragmentary to serve as meaningful interface contract identifiers.
+func isSharedObjectNoise(name string) bool {
+	// Single-token stopwords and very generic terms
+	noise := map[string]bool{
+		"third": true, "feeds": true, "controls": true,
+		"relationship": true, "data": true, "system": true,
+		"service": true, "output": true, "input": true,
+	}
+	if noise[name] {
+		return true
+	}
+	// Objects containing verb conjugation fragments (decisions_are_ad, generates_audit)
+	parts := strings.Split(name, "_")
+	verbFragments := map[string]bool{
+		"are": true, "is": true, "was": true, "were": true,
+		"has": true, "have": true, "had": true, "does": true,
+		"generates": true, "produces": true, "creates": true,
+	}
+	if len(parts) >= 2 {
+		// Check if first token is a verb form (verb_noun pattern from sentence)
+		if verbFragments[parts[0]] {
+			return true
+		}
+		// Check if any middle token is a copula/auxiliary
+		for _, p := range parts[1 : len(parts)-1] {
+			if verbFragments[p] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// signedCoordName generates a coordinate name from the top-2 action loadings.
+// Same-sign loadings → "detect_evaluate" (co-occurring actions).
+// Opposite-sign loadings → "detect_vs_evaluate" (trading-off actions).
+// Single action fallback → "detect".
+func signedCoordName(loadings []float64, names []string) string {
+	if len(loadings) == 0 || len(names) == 0 {
+		return "coord"
+	}
+
+	type entry struct {
+		name string
+		val  float64
+	}
+	entries := make([]entry, 0, len(loadings))
+	for i := 0; i < len(loadings) && i < len(names); i++ {
+		entries = append(entries, entry{names[i], loadings[i]})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return math.Abs(entries[i].val) > math.Abs(entries[j].val)
+	})
+
+	if len(entries) == 1 || math.Abs(entries[1].val) < 0.05 {
+		return entries[0].name
+	}
+
+	// Top-2: check sign relationship
+	if (entries[0].val > 0) != (entries[1].val > 0) {
+		// Opposite signs: trading off
+		return entries[0].name + "_vs_" + entries[1].name
+	}
+	// Same signs: co-occurring
+	return entries[0].name + "_" + entries[1].name
+}
+
+// deduplicateCoordNames ensures no two coordinates share the same name.
+// If duplicates exist, appends top object name from abs-projected weights.
+func deduplicateCoordNames(discovered []DiscoveredCoordinate, triples *TripleSet) {
+	nameCount := make(map[string]int)
+	for _, dc := range discovered {
+		nameCount[dc.Name]++
+	}
+
+	for i := range discovered {
+		if nameCount[discovered[i].Name] <= 1 {
+			continue
+		}
+		// Disambiguation: append top object
+		topObj := topLoadings(discovered[i].ObjectWeights, triples.Objects, 1)
+		if len(topObj) > 0 {
+			discovered[i].Name = discovered[i].Name + "_" + topObj[0]
+			discovered[i].CoordinateSpec.Name = discovered[i].Name
+		}
+	}
 }
 
 // discoveredToCoords extracts the embedded CoordinateSpec from each DiscoveredCoordinate.

@@ -47,9 +47,14 @@ type PlanConfig struct {
 
 	// Data-driven verb/object basis discovery (default: disabled)
 	BasisDiscovery BasisDiscoveryConfig
+
+	// Post-construction tensor confidence spreading (default: enabled)
+	TensorSpread SpreadConfig
 }
 
 // DefaultPlanConfig returns sensible defaults.
+// Enrichment and BasisDiscovery are enabled by default for best fidelity.
+// Use --no-enrichment / --no-basis-discovery CLI flags to disable.
 func DefaultPlanConfig() PlanConfig {
 	return PlanConfig{
 		Name:                      "auto-generated",
@@ -70,6 +75,21 @@ func DefaultPlanConfig() PlanConfig {
 		MassSVMultiplier:          2.0,
 		DampingEntropyMultiplier:  3.0,
 		MergeEmptyCoords:          true,
+		Enrichment: EnrichmentConfig{
+			Enabled:          true,
+			TFIDFAlpha:       0.3,
+			VerbMinSim:       0.6,
+			ObjectMinSim:     0.5,
+			AggregationDecay: 0.7,
+		},
+		BasisDiscovery: BasisDiscoveryConfig{
+			Enabled:         true,
+			VarianceFloor:   0.85,
+			MaxVerbClusters: 12,
+			MaxObjClusters:  25,
+			UseTFIDFObjects: true,
+		},
+		TensorSpread: DefaultSpreadConfig(),
 	}
 }
 
@@ -97,12 +117,19 @@ type DependencySpec struct {
 
 // CouplingSpec describes an energy coupling between coordinates.
 type CouplingSpec struct {
-	Type        string   `json:"type"`
-	Coordinates []string `json:"coordinates,omitempty"`
-	Blocked     string   `json:"blocked,omitempty"`
-	Blocker     string   `json:"blocker,omitempty"`
-	Strength    float64  `json:"strength"`
-	Description string   `json:"description"`
+	Type          string   `json:"type"`
+	Coordinates   []string `json:"coordinates,omitempty"`
+	Blocked       string   `json:"blocked,omitempty"`
+	Blocker       string   `json:"blocker,omitempty"`
+	Strength      float64  `json:"strength"`
+	Description   string   `json:"description"`
+	SharedObjects []string `json:"shared_objects,omitempty"`
+}
+
+// ServiceMeta holds per-service metadata from the MissionLens.
+type ServiceMeta struct {
+	Eyebrow string // category label (e.g., "Security", "Analytics")
+	Problem string // service-level problem statement
 }
 
 // PlanResult holds the complete output of the planning pipeline.
@@ -115,12 +142,33 @@ type PlanResult struct {
 	RankAnalysis           *RankAnalysis           `json:"rank_analysis,omitempty"`
 	DiscoveredCoordinates  []DiscoveredCoordinate  `json:"discovered_coordinates,omitempty"`
 	UseCaseMetadata        map[string]*UseCaseMeta `json:"use_case_metadata,omitempty"`
+	Trajectory             *TrajectoryResult       `json:"trajectory,omitempty"`
+	Couplings              []CouplingSpec          `json:"couplings,omitempty"`
 	FeatureRegistry        *FeatureRegistry                      `json:"-"`
 	CoordinateFeatures     map[string]*CoordinateFeatures        `json:"-"`
 	FeatureGraphs          map[string]*FeatureGraph              `json:"-"`
 	DiscoveredBasis        *DiscoveredBasis                      `json:"-"`
 	QualityReport          *QualityReport                        `json:"-"`
 	Triples                *TripleSet                            `json:"-"`
+	ServiceMetadata        map[string]ServiceMeta                `json:"-"`
+}
+
+// buildServiceMetadata extracts Eyebrow and Problem from MissionLens for each service.
+func buildServiceMetadata(services []MissionService, lens string) map[string]ServiceMeta {
+	meta := make(map[string]ServiceMeta)
+	for _, svc := range services {
+		var l MissionLens
+		if lens == "finance" {
+			l = svc.Finance
+		} else {
+			l = svc.Tech
+		}
+		meta[svc.Key] = ServiceMeta{
+			Eyebrow: l.Eyebrow,
+			Problem: l.Problem,
+		}
+	}
+	return meta
 }
 
 // BuildProblemSpec assembles a ProblemSpec from DAG analysis, scores, and optional Tucker decomposition.
@@ -147,7 +195,7 @@ func BuildProblemSpec(dag *FlowDAG, scores []NodeScore, tucker *TuckerResult, tr
 		discoveredCoords = DiscoverCoordinates(tucker, triples, config)
 		coords = discoveredToCoords(discoveredCoords)
 		deps = projectDependencies(dag.CrossServiceEdges(triples.Triples...), tucker, triples, discoveredCoords)
-		couplings = buildDiscoveredCouplings(discoveredCoords, tucker)
+		couplings = buildDiscoveredCouplings(discoveredCoords, tucker, triples.Objects)
 	} else {
 		// Service-based coordinates (backward compatible)
 		coords = buildCoordinates(triples, dag, svcRankMap, tucker, config)
@@ -180,13 +228,31 @@ func BuildProblemSpec(dag *FlowDAG, scores []NodeScore, tucker *TuckerResult, tr
 		spec["coordinate_context"] = discoveredCoordsToContext(discoveredCoords, metadata)
 	}
 
-	return &PlanResult{
+	result := &PlanResult{
 		ProblemSpec:            spec,
 		FlowDAG:               dag,
 		Scores:                scores,
 		Coordinates:           coords,
 		DiscoveredCoordinates: discoveredCoords,
+		Couplings:             couplings,
 	}
+
+	// Run Go-native solver inline when Tucker-derived coordinates exist
+	if useTucker && len(coords) > 0 {
+		solverCfg := SolverConfig{
+			NumSteps:         config.NumSteps,
+			NumPhases:        config.NumPhases,
+			T:                config.T,
+			GoalStrength:     config.GoalStrength,
+			WallStrength:     config.WallStrength,
+			BarrierSharpness: 10.0,
+			MaxNewtonIter:    100,
+			NewtonTol:        1e-8,
+		}
+		result.Trajectory = SolveTrajectory(coords, deps, couplings, solverCfg)
+	}
+
+	return result
 }
 
 // buildCoordinates creates one coordinate per service.
@@ -552,6 +618,9 @@ func couplingsToMaps(couplings []CouplingSpec) []map[string]any {
 		if c.Blocker != "" {
 			m["blocker"] = c.Blocker
 		}
+		if len(c.SharedObjects) > 0 {
+			m["shared_objects"] = c.SharedObjects
+		}
 		out[i] = m
 	}
 	return out
@@ -653,6 +722,9 @@ func appendUnique(slice []string, val string) []string {
 // runPipelineFromTriples executes steps 2-7 of the pipeline from pre-extracted triples.
 // metadata is optional — non-nil when coming from mission pipeline.
 func runPipelineFromTriples(triples *TripleSet, config PlanConfig, metadata map[string]*UseCaseMeta) *PlanResult {
+	// Step 1.5: Normalize objects (strip articles, truncate long names)
+	normalizeObjects(triples)
+
 	// Step 2: Build flow DAG (uses raw triples — no compression)
 	dag := BuildFlowDAG(triples)
 
@@ -732,6 +804,9 @@ func runEnrichedPipelineFromTriples(triples *TripleSet, services []MissionServic
 	}
 	modulated.computeDimensions()
 
+	// Step 2.5: Normalize objects (strip articles, truncate long names)
+	normalizeObjects(modulated)
+
 	// Step 3: Build flow DAG (uses raw/modulated triples — no compression)
 	dag := BuildFlowDAG(modulated)
 
@@ -743,7 +818,18 @@ func runEnrichedPipelineFromTriples(triples *TripleSet, services []MissionServic
 	} else {
 		objects = NewNgramObjectSimilarity(3, corpus)
 	}
-	compressed := CompressTriplesSoft(modulated, verbs, objects)
+
+	// Step 4b: Spread triples before compression
+	spreadInput := modulated
+	if config.TensorSpread.Enabled {
+		spreadObjects := ObjectSimilarity(objects)
+		if config.TensorSpread.ClusterBoost > 0 {
+			spreadObjects = NewClusterBoostedObjectSimilarity(objects, config.TensorSpread.ClusterBoost)
+		}
+		spreadInput = SpreadTriples(modulated, verbs, spreadObjects, config.TensorSpread)
+	}
+
+	compressed := CompressTriplesSoft(spreadInput, verbs, objects)
 
 	if len(compressed.Triples) == 0 {
 		// Fallback to standard pipeline
@@ -752,6 +838,16 @@ func runEnrichedPipelineFromTriples(triples *TripleSet, services []MissionServic
 
 	// Step 5: Build enriched tensor (sum-with-decay instead of max)
 	tensor := BuildEnrichedTensor(compressed, cfg)
+
+	// Step 5b: Post-compression spreading (catches cross-group verb pairs
+	// like detect↔enrich that pre-compression spreading can't reach).
+	if config.TensorSpread.Enabled {
+		postObjects := NewClusterBoostedObjectSimilarity(
+			NewTFIDFObjectSimilarity(corpus, tensor.Objects),
+			config.TensorSpread.ClusterBoost,
+		)
+		tensor = SpreadTensorConfidence(tensor, verbs, postObjects, config.TensorSpread)
+	}
 
 	// Step 6: Rank selection + Tucker decomposition
 	var tucker *TuckerResult
@@ -823,6 +919,9 @@ func runDiscoveryPipelineFromTriples(triples *TripleSet, services []MissionServi
 	}
 	modulated.computeDimensions()
 
+	// Step 2.5: Normalize objects (strip articles, truncate long names)
+	normalizeObjects(modulated)
+
 	// Step 3: Build flow DAG
 	dag := BuildFlowDAG(modulated)
 
@@ -862,15 +961,37 @@ func runDiscoveryPipelineFromTriples(triples *TripleSet, services []MissionServi
 		basis.ObjectClusters = objBasis.ObjectClusters
 	}
 
-	// Step 5: Compress triples using discovered clusters
-	compressed := CompressTriplesByDiscovery(modulated, basis)
+	// Step 5: Spread triples BEFORE compression (pre-compression actions
+	// have high within-group similarity for effective spreading; post-compression
+	// cluster centroids are intentionally orthogonal).
+	spreadInput := modulated
+	if config.TensorSpread.Enabled {
+		spreadObjects := ObjectSimilarity(objects)
+		if config.TensorSpread.ClusterBoost > 0 {
+			spreadObjects = NewClusterBoostedObjectSimilarity(objects, config.TensorSpread.ClusterBoost)
+		}
+		spreadInput = SpreadTriples(modulated, verbs, spreadObjects, config.TensorSpread)
+	}
+
+	// Step 6: Compress triples using discovered clusters
+	compressed := CompressTriplesByDiscovery(spreadInput, basis)
 
 	if len(compressed.Triples) == 0 {
 		return runEnrichedPipelineFromTriples(triples, services, lens, config, metadata)
 	}
 
-	// Step 6: Build enriched tensor
+	// Step 7: Build enriched tensor
 	tensor := BuildEnrichedTensor(compressed, eCfg)
+
+	// Step 7b: Post-compression spreading (catches cross-group verb pairs
+	// like detect↔enrich that pre-compression spreading can't reach).
+	if config.TensorSpread.Enabled {
+		postObjects := NewClusterBoostedObjectSimilarity(
+			NewTFIDFObjectSimilarity(corpus, tensor.Objects),
+			config.TensorSpread.ClusterBoost,
+		)
+		tensor = SpreadTensorConfidence(tensor, verbs, postObjects, config.TensorSpread)
+	}
 
 	// Step 7: Rank selection + Tucker decomposition
 	var tucker *TuckerResult
@@ -890,6 +1011,15 @@ func runDiscoveryPipelineFromTriples(triples *TripleSet, services []MissionServi
 		tucker = tensor.DecomposeOrSkip()
 	}
 
+	// Attach tensor dimension names so downstream code (DiscoverCoordinates,
+	// buildDiscoveredCouplings) maps matrix indices to the correct
+	// (normalized, compressed) names rather than the raw input triple names.
+	if tucker != nil {
+		tucker.ServiceNames = tensor.Services
+		tucker.ActionNames = tensor.Actions
+		tucker.ObjectNames = tensor.Objects
+	}
+
 	// Step 8: Score nodes
 	scores := ScoreNodes(dag)
 
@@ -906,12 +1036,30 @@ func runDiscoveryPipelineFromTriples(triples *TripleSet, services []MissionServi
 }
 
 // RunPipeline executes the full extraction pipeline: text → triples → DAG → tensor → scores → ProblemSpec.
+// When enrichment/basis discovery are enabled (default), routes through the discovery pipeline
+// with nil-safe corpus handling (free text has no MissionService structs).
 func RunPipeline(text string, config PlanConfig) *PlanResult {
 	// Step 1: Extract triples
 	triples := ExtractTriplesMultiService(text)
 	if len(triples.Triples) == 0 {
 		// Try single-service extraction
 		triples = ExtractTriples(text, config.Name)
+	}
+
+	if config.BasisDiscovery.Enabled {
+		// Build synthetic services from extracted triples for corpus
+		var services []MissionService
+		for _, svc := range triples.Services {
+			services = append(services, MissionService{Key: svc})
+		}
+		return runDiscoveryPipelineFromTriples(triples, services, "tech", config, nil)
+	}
+	if config.Enrichment.Enabled {
+		var services []MissionService
+		for _, svc := range triples.Services {
+			services = append(services, MissionService{Key: svc})
+		}
+		return runEnrichedPipelineFromTriples(triples, services, "tech", config, nil)
 	}
 	return runPipelineFromTriples(triples, config, nil)
 }
@@ -929,8 +1077,12 @@ func RunMissionPipeline(services []MissionService, lens string, config PlanConfi
 	regexTriples, metadata := MissionToTriples(services, lens)
 	triples := regexTriples
 
+	// Hoist structTriples so it's accessible in both the merge block and
+	// the BasisDiscovery branch (for selective filtering).
+	var structTriples *TripleSet
 	if config.StructuredExtraction.Enabled {
-		structTriples, structMeta := ExtractStructuredTriples(services, lens, config.StructuredExtraction)
+		var structMeta map[string]*UseCaseMeta
+		structTriples, structMeta = ExtractStructuredTriples(services, lens, config.StructuredExtraction)
 		if structMeta != nil {
 			for k, v := range structMeta {
 				metadata[k] = v
@@ -950,13 +1102,27 @@ func RunMissionPipeline(services []MissionService, lens string, config PlanConfi
 		// gets cli/api/webhook triples with identical verb distributions),
 		// which collapses Tucker HOSVD to 1-2 coordinates. Regex triples
 		// preserve differentiated verb profiles per service.
-		// Structured metadata is still passed through for feature enrichment.
-		result = runDiscoveryPipelineFromTriples(regexTriples, services, lens, config, metadata)
+		//
+		// However, structured triples with genuinely differentiated verbs
+		// (e.g. "scan", "validate") are safe to include — they add density
+		// without homogenizing. FilterDifferentiatedStructured blocks generic
+		// verbs (deploy/emit/run/call/implement) and passes the rest.
+		tensorTriples := regexTriples
+		if structTriples != nil {
+			diffTriples := FilterDifferentiatedStructured(structTriples)
+			if diffTriples != nil && len(diffTriples.Triples) > 0 {
+				tensorTriples = MergeTripleSets(regexTriples, diffTriples)
+			}
+		}
+		result = runDiscoveryPipelineFromTriples(tensorTriples, services, lens, config, metadata)
 	} else if config.Enrichment.Enabled {
 		result = runEnrichedPipelineFromTriples(triples, services, lens, config, metadata)
 	} else {
 		result = runPipelineFromTriples(triples, config, metadata)
 	}
+
+	// Populate service metadata from mission lens
+	result.ServiceMetadata = buildServiceMetadata(services, lens)
 
 	// Build feature registry + score against discovered coordinates
 	if len(result.DiscoveredCoordinates) > 0 {

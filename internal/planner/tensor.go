@@ -1,13 +1,8 @@
 package planner
 
 import (
-	"bytes"
 	"encoding/json"
-	"fmt"
 	"math"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 )
 
 // Tensor3 is a 3-mode binary tensor: Service × Action × Object.
@@ -33,6 +28,11 @@ type TuckerResult struct {
 	ExplainedVariance float64              `json:"explained_variance"`
 	CoordinateLabels  []string             `json:"coordinate_labels"`
 	SingularValues    map[string][]float64 `json:"singular_values,omitempty"`
+	// Dimension names from the tensor used for decomposition.
+	// Set by the pipeline so downstream code maps matrix indices to names.
+	ServiceNames []string `json:"service_names,omitempty"`
+	ActionNames  []string `json:"action_names,omitempty"`
+	ObjectNames  []string `json:"object_names,omitempty"`
 }
 
 // SpectrumResult holds SVD singular value spectra per mode.
@@ -88,102 +88,25 @@ func (t *Tensor3) ToJSON() ([]byte, error) {
 	return json.Marshal(t)
 }
 
-// Decompose calls the Python Tucker bridge script and returns the decomposition.
-// It searches for tucker_bridge.py relative to this source file's directory.
+// Decompose performs Tucker HOSVD decomposition using the Go-native backend.
+// Ranks are auto-selected from the singular value spectrum.
 func (t *Tensor3) Decompose() (*TuckerResult, error) {
-	inputJSON, err := t.ToJSON()
-	if err != nil {
-		return nil, fmt.Errorf("marshal tensor: %w", err)
-	}
-
-	scriptPath := findTuckerScript()
-
-	cmd := exec.Command("python3", scriptPath)
-	cmd.Stdin = bytes.NewReader(inputJSON)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("tucker_bridge.py failed: %v\nstderr: %s", err, stderr.String())
-	}
-
-	var result TuckerResult
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		return nil, fmt.Errorf("decode tucker result: %w\nraw output: %s", err, stdout.String())
-	}
-	return &result, nil
+	ranks := autoSelectRanks(t)
+	return hosvd(t, ranks)
 }
 
-// Analyze calls the Python bridge in "analyze" mode to get SVD spectra without
-// performing a full decomposition.
+// Analyze returns SVD singular value spectra per mode using the Go-native backend.
 func (t *Tensor3) Analyze() (*SpectrumResult, error) {
-	// Build input JSON with mode=analyze
-	input := struct {
-		*Tensor3
-		Mode string `json:"mode"`
-	}{Tensor3: t, Mode: "analyze"}
-
-	inputJSON, err := json.Marshal(input)
-	if err != nil {
-		return nil, fmt.Errorf("marshal tensor: %w", err)
-	}
-
-	scriptPath := findTuckerScript()
-
-	cmd := exec.Command("python3", scriptPath)
-	cmd.Stdin = bytes.NewReader(inputJSON)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("tucker_bridge.py (analyze) failed: %v\nstderr: %s", err, stderr.String())
-	}
-
-	var result SpectrumResult
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		return nil, fmt.Errorf("decode spectrum result: %w\nraw output: %s", err, stdout.String())
-	}
-	return &result, nil
+	return svdSpectra(t)
 }
 
-// DecomposeWithRanks calls the Python bridge with explicit rank overrides.
+// DecomposeWithRanks performs Tucker HOSVD with explicit rank overrides.
 func (t *Tensor3) DecomposeWithRanks(ranks [3]int) (*TuckerResult, error) {
-	input := struct {
-		*Tensor3
-		Ranks [3]int `json:"ranks"`
-	}{Tensor3: t, Ranks: ranks}
-
-	inputJSON, err := json.Marshal(input)
-	if err != nil {
-		return nil, fmt.Errorf("marshal tensor: %w", err)
-	}
-
-	scriptPath := findTuckerScript()
-
-	cmd := exec.Command("python3", scriptPath)
-	cmd.Stdin = bytes.NewReader(inputJSON)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("tucker_bridge.py failed: %v\nstderr: %s", err, stderr.String())
-	}
-
-	var result TuckerResult
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		return nil, fmt.Errorf("decode tucker result: %w\nraw output: %s", err, stdout.String())
-	}
-	return &result, nil
+	return hosvd(t, ranks)
 }
 
-// DecomposeOrSkip runs Tucker decomposition, returning nil if Python is unavailable.
-// This allows the pipeline to work without Python (coordinates are derived from
+// DecomposeOrSkip runs Tucker decomposition, returning nil on any error.
+// This allows the pipeline to degrade gracefully (coordinates are derived from
 // DAG scoring alone, Tucker adds refinement).
 func (t *Tensor3) DecomposeOrSkip() *TuckerResult {
 	result, err := t.Decompose()
@@ -267,10 +190,10 @@ type EnrichmentConfig struct {
 	AggregationDecay float64 // sum decay factor for dedup (default 0.7)
 }
 
-// DefaultEnrichmentConfig returns the default enrichment configuration.
+// DefaultEnrichmentConfig returns the default enrichment configuration (enabled).
 func DefaultEnrichmentConfig() EnrichmentConfig {
 	return EnrichmentConfig{
-		Enabled:          false,
+		Enabled:          true,
 		TFIDFAlpha:       0.3,
 		VerbMinSim:       0.6,
 		ObjectMinSim:     0.5,
@@ -359,12 +282,6 @@ func indexMap(keys []string) map[string]int {
 	return m
 }
 
-// findTuckerScript locates tucker_bridge.py relative to this source file.
-func findTuckerScript() string {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if ok {
-		dir := filepath.Dir(thisFile)
-		return filepath.Join(dir, "tucker_bridge.py")
-	}
-	return "tucker_bridge.py"
-}
+// findTuckerScript is deprecated — Go-native HOSVD replaces the Python bridge.
+// Kept as a no-op reference; tucker_bridge.py remains on disk as documentation.
+// func findTuckerScript() string { ... }

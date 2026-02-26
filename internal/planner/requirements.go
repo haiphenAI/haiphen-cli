@@ -190,13 +190,31 @@ type ToolSpec struct {
 	DependsOn   []string  `json:"depends_on,omitempty"`  // Tool names this depends on
 }
 
+// qualifyGenericName prefixes a generic single-word identifier with the service
+// name to avoid ambiguous names like "Analyze" or "Build" in multi-service outputs.
+func qualifyGenericName(identifier, service string) string {
+	if service == "" || strings.Contains(identifier, " ") || strings.Contains(identifier, "_") || strings.Contains(identifier, "-") || strings.Contains(identifier, "/") {
+		return identifier
+	}
+	// Only qualify short single-word identifiers (likely generic step names)
+	if len(identifier) <= 20 {
+		return service + ": " + identifier
+	}
+	return identifier
+}
+
 // FeatureToToolSpec converts a scored feature into a tool specification.
 // If fg is non-nil, dependency edges from the graph populate DependsOn.
 func FeatureToToolSpec(sf *ScoredFeature, fg *FeatureGraph) ToolSpec {
 	tt := assetToToolType[sf.AssetType]
 
+	name := sf.Identifier
+	if sf.AssetType == AssetStep || sf.AssetType == AssetFeature {
+		name = qualifyGenericName(name, sf.Service)
+	}
+
 	ts := ToolSpec{
-		Name:        sf.Identifier,
+		Name:        name,
 		Description: sf.Detail,
 		ToolType:    tt,
 		Tier:        tierOrder[sf.AssetType],
@@ -469,6 +487,7 @@ type RequirementsDoc struct {
 	Metadata    RequirementsMetadata       `json:"metadata"`
 	Coordinates []CoordinateRequirement    `json:"coordinates"`
 	Phases      []PhaseRequirement         `json:"phases,omitempty"`
+	Couplings   []CouplingSpec             `json:"couplings,omitempty"`
 	Provenance  ProvenanceSummary          `json:"provenance"`
 }
 
@@ -494,6 +513,12 @@ type CoordinateRequirement struct {
 	Items        []RequirementItem `json:"items"`
 }
 
+// EffortSignal captures coordinate mass and peak solver force for sizing.
+type EffortSignal struct {
+	Mass  float64 `json:"mass"`
+	Force float64 `json:"force"`
+}
+
 // RequirementItem is a single actionable requirement with full provenance.
 type RequirementItem struct {
 	ID                 string          `json:"id"`
@@ -505,7 +530,15 @@ type RequirementItem struct {
 	Provenance         ProvenanceChain `json:"provenance"`
 	DependsOn          []string        `json:"depends_on,omitempty"`
 	MVPPath            []string        `json:"mvp_path,omitempty"`            // for products: backward requires chain
-	AcceptanceCriteria string          `json:"acceptance_criteria,omitempty"` // from UseCaseMeta.Problem
+	AcceptanceCriteria string          `json:"acceptance_criteria,omitempty"` // from UseCaseMeta.Problem or derived from graph
+	Inputs             []ToolParam     `json:"inputs,omitempty"`              // I/O from ToolSpec (CLI parsing, API parsing, or tensor derivation)
+	Outputs            []ToolParam     `json:"outputs,omitempty"`
+	Invocation         string          `json:"invocation,omitempty"`          // execution hint (CLI command, API path, or derived pattern)
+	Category           string          `json:"category,omitempty"`            // from MissionLens.Eyebrow
+	Solution           string          `json:"solution,omitempty"`            // from UseCaseMeta.Solution
+	MVPComposition     map[string]int  `json:"mvp_composition,omitempty"`    // tier label → count
+	IntegrationObjects []string        `json:"integration_objects,omitempty"` // shared objects from couplings
+	EffortSignal       *EffortSignal   `json:"effort_signal,omitempty"`      // mass + peak force
 }
 
 // PhaseRequirement maps solver phases to coordinate progress.
@@ -569,6 +602,9 @@ func BuildRequirementsDoc(result *PlanResult, schema AggregationSchema) *Require
 		doc.Metadata.TensorDensity = round4(result.Tensor.Density())
 	}
 
+	// Propagate couplings with SharedObjects
+	doc.Couplings = result.Couplings
+
 	// Look up coordinate-level discovered data
 	dcByName := make(map[string]*DiscoveredCoordinate)
 	for i := range result.DiscoveredCoordinates {
@@ -624,8 +660,8 @@ func BuildRequirementsDoc(result *PlanResult, schema AggregationSchema) *Require
 			scored := applySchemaFilter(cf.Scored, graphCfg, toolCfg)
 
 			for i, sf := range scored {
-				// Level 4: ToolSpec
-				ts := FeatureToToolSpec(&sf, fg)
+				// Level 4: ToolSpec (with tensor fallback for I/O)
+				ts := FeatureToToolSpecWithTensor(&sf, fg, dc, result.Tensor)
 
 				// Apply tool-level pruning
 				if ts.Score < toolCfg.WeightFloor {
@@ -638,36 +674,96 @@ func BuildRequirementsDoc(result *PlanResult, schema AggregationSchema) *Require
 				// Level 5: RequirementItem
 				provenance := BuildProvenanceChain(&sf, coord.Name, dc, result.Tensor, fg, &ts)
 
+				itemTitle := sf.Identifier
+				if sf.AssetType == AssetStep || sf.AssetType == AssetFeature {
+					itemTitle = qualifyGenericName(itemTitle, sf.Service)
+				}
+
 				item := RequirementItem{
 					ID:          fmt.Sprintf("%s-%d", coord.Name, i),
-					Title:       sf.Identifier,
+					Title:       itemTitle,
 					Description: sf.Detail,
 					Tier:        tierOrder[sf.AssetType],
 					AssetType:   string(sf.AssetType),
 					Score:       sf.Score,
 					Provenance:  provenance,
 					DependsOn:   ts.DependsOn,
+					Inputs:      ts.Inputs,
+					Outputs:     ts.Outputs,
+					Invocation:  ts.Invocation,
 				}
 
-				// MVP path for products
+				// MVP path + composition for products
 				if sf.AssetType == AssetUseCase && fg != nil {
 					key := tupleKey(&sf)
 					if nodeID, ok := fg.nodeByTuple[key]; ok {
 						path := fg.MVPPath(nodeID)
+						comp := make(map[string]int)
 						for _, n := range path {
 							item.MVPPath = append(item.MVPPath, n.Label)
+							comp[mvpTierLabel(nodeTypeTier(n.NodeType))]++
+						}
+						if len(comp) > 0 {
+							item.MVPComposition = comp
 						}
 					}
 				}
 
-				// Acceptance criteria from use case Problem field
+				// Acceptance criteria + solution from use case metadata
 				if sf.AssetType == AssetUseCase && result.UseCaseMetadata != nil {
 					for _, ucm := range result.UseCaseMetadata {
 						if ucm.Title == sf.Identifier && ucm.Service == sf.Service {
 							item.AcceptanceCriteria = ucm.Problem
+							if ucm.Solution != "" {
+								item.Solution = ucm.Solution
+							}
 							break
 						}
 					}
+				}
+
+				// Acceptance criteria for features/steps: derive from dependent use cases
+				if (sf.AssetType == AssetFeature || sf.AssetType == AssetStep) && fg != nil {
+					item.AcceptanceCriteria = deriveFeatureAcceptance(&sf, fg, result.UseCaseMetadata)
+				}
+
+				// Service category from MissionLens.Eyebrow
+				if result.ServiceMetadata != nil {
+					if sm, ok := result.ServiceMetadata[sf.Service]; ok && sm.Eyebrow != "" {
+						item.Category = sm.Eyebrow
+					}
+				}
+
+				// Integration contracts from CouplingSpec shared objects
+				if sf.AssetType == AssetUseCase && len(result.Couplings) > 0 {
+					seen := make(map[string]bool)
+					for _, c := range result.Couplings {
+						if len(c.SharedObjects) == 0 || len(c.Coordinates) < 2 {
+							continue
+						}
+						if c.Coordinates[0] == coord.Name || c.Coordinates[1] == coord.Name {
+							for _, obj := range c.SharedObjects {
+								if !seen[obj] {
+									seen[obj] = true
+									item.IntegrationObjects = append(item.IntegrationObjects, obj)
+								}
+							}
+						}
+					}
+					sort.Strings(item.IntegrationObjects)
+				}
+
+				// Effort signal from coordinate mass + solver trajectory peak force
+				if sf.AssetType == AssetUseCase {
+					es := &EffortSignal{Mass: coord.Mass}
+					if result.Trajectory != nil {
+						for _, phase := range result.Trajectory.Phases {
+							if f, ok := phase.Forces[coord.Name]; ok && f > es.Force {
+								es.Force = f
+							}
+						}
+					}
+					item.EffortSignal = es
 				}
 
 				cr.Items = append(cr.Items, item)
@@ -798,12 +894,15 @@ func estimateSignalFidelity(triples, tensorNZ, coords, graphNodes, reqs int) flo
 
 // TrajectoryData holds parsed solver output for injection into requirements.
 type TrajectoryData struct {
-	Name        string          `json:"name"`
-	Action      float64         `json:"action"`
-	Converged   bool            `json:"converged"`
-	Iterations  int             `json:"iterations"`
-	Coordinates []TrajCoord     `json:"coordinates"`
-	Phases      []TrajPhase     `json:"phases"`
+	Name            string          `json:"name"`
+	Action          float64         `json:"action"`
+	Converged       bool            `json:"converged"`
+	Iterations      int             `json:"iterations"`
+	Coordinates     []TrajCoord     `json:"coordinates"`
+	Phases          []TrajPhase     `json:"phases"`
+	SolverMethod    string          `json:"solver_method,omitempty"`
+	ClassicalAction float64         `json:"classical_action,omitempty"`
+	EOMResidual     float64         `json:"eom_residual,omitempty"`
 }
 
 // TrajCoord holds one coordinate's trajectory values.
@@ -823,6 +922,29 @@ type TrajPhase struct {
 		Delta float64 `json:"delta"`
 	} `json:"active_coords"`
 	Forces map[string]float64 `json:"forces"`
+}
+
+// TrajectoryResultToData converts a Go-native TrajectoryResult into TrajectoryData
+// for the existing InjectTrajectory path.
+func TrajectoryResultToData(tr *TrajectoryResult, coords []CoordinateSpec) TrajectoryData {
+	td := TrajectoryData{
+		Name:            "go-native-bvp",
+		Action:          tr.ClassicalAction,
+		Converged:       tr.Converged,
+		Iterations:      tr.Iterations,
+		SolverMethod:    "newton-bvp",
+		ClassicalAction: tr.ClassicalAction,
+		EOMResidual:     tr.EOMResidual,
+		Phases:          tr.Phases,
+	}
+
+	for i := 0; i < len(coords) && i < len(tr.Q); i++ {
+		td.Coordinates = append(td.Coordinates, TrajCoord{
+			Name:   coords[i].Name,
+			Values: tr.Q[i],
+		})
+	}
+	return td
 }
 
 // InjectTrajectory populates the Phases field of a RequirementsDoc from
@@ -916,6 +1038,283 @@ func VerifyProvenance(doc *RequirementsDoc) (complete, gaps int) {
 		}
 	}
 	return
+}
+
+// ---- Tensor-Derived I/O (Level 4 fallback) ----
+
+// inputVerbs are actions that typically consume data (→ input).
+var inputVerbs = map[string]bool{
+	"acquire": true, "detect": true, "ingest": true, "fetch": true,
+	"read": true, "load": true, "import": true, "consume": true,
+	"collect": true, "receive": true, "extract": true, "monitor": true,
+	"scrape": true, "download": true, "pull": true,
+}
+
+// outputVerbs are actions that typically produce data (→ output).
+var outputVerbs = map[string]bool{
+	"persist": true, "deliver": true, "emit": true, "output": true,
+	"publish": true, "send": true, "write": true, "store": true,
+	"generate": true, "produce": true, "create": true, "build": true,
+	"save": true, "cache": true, "export": true,
+}
+
+// deriveIOFromTensor extracts input/output parameters from a tensor cross-section.
+// For service sf.Service, it finds T[s,:,:] and classifies objects by action role:
+//   - inputVerbs (acquire/detect/ingest) → input
+//   - outputVerbs (persist/deliver/emit) → output
+//   - transform verbs → weighted toward input (features are primarily consumers)
+//
+// Each object is assigned exclusively to inputs OR outputs (never both).
+// Cap at 5 inputs + 5 outputs, sorted by weight descending.
+func deriveIOFromTensor(sf *ScoredFeature, dc *DiscoveredCoordinate, tensor *Tensor3) (inputs, outputs []ToolParam) {
+	if tensor == nil || sf == nil {
+		return nil, nil
+	}
+
+	svcIdx := indexMap(tensor.Services)
+	si, ok := svcIdx[sf.Service]
+	if !ok {
+		return nil, nil
+	}
+
+	// Collect per-object weights from the tensor slice T[s, :, o],
+	// tracking input vs output evidence separately.
+	type objWeight struct {
+		name      string
+		weight    float64
+		inWeight  float64 // cumulative weight from input verbs
+		outWeight float64 // cumulative weight from output verbs
+	}
+
+	objMap := make(map[string]*objWeight)
+	for ai, action := range tensor.Actions {
+		for oi, object := range tensor.Objects {
+			idx := si*tensor.DimA*tensor.DimO + ai*tensor.DimO + oi
+			val := tensor.Data[idx]
+			if val == 0 {
+				continue
+			}
+
+			ow, exists := objMap[object]
+			if !exists {
+				ow = &objWeight{name: object}
+				objMap[object] = ow
+			}
+			ow.weight += val
+
+			if inputVerbs[action] {
+				ow.inWeight += val
+			} else if outputVerbs[action] {
+				ow.outWeight += val
+			}
+			// Transform verbs contribute to total weight but don't
+			// bias toward input or output — classification is decided
+			// by the explicit evidence below.
+		}
+	}
+
+	// Sort by weight descending
+	var sorted []objWeight
+	for _, ow := range objMap {
+		sorted = append(sorted, *ow)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].weight > sorted[j].weight
+	})
+
+	// Assign each object exclusively to inputs OR outputs:
+	//   - Explicit input evidence only → input
+	//   - Explicit output evidence only → output
+	//   - Both → whichever has higher weight
+	//   - Neither (transform-only) → input (features consume data)
+	for _, ow := range sorted {
+		paramType := inferParamType(ow.name)
+		isIn := false
+		if ow.inWeight > 0 && ow.outWeight == 0 {
+			isIn = true
+		} else if ow.outWeight > 0 && ow.inWeight == 0 {
+			isIn = false
+		} else if ow.inWeight > 0 && ow.outWeight > 0 {
+			isIn = ow.inWeight >= ow.outWeight
+		} else {
+			// Transform-only: default to input
+			isIn = true
+		}
+
+		if isIn && len(inputs) < 5 {
+			inputs = append(inputs, ToolParam{Name: ow.name, Type: paramType, Required: true})
+		} else if !isIn && len(outputs) < 5 {
+			outputs = append(outputs, ToolParam{Name: ow.name, Type: paramType})
+		}
+	}
+	return inputs, outputs
+}
+
+// inferParamType guesses a JSON-schema type from an object name suffix.
+func inferParamType(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasSuffix(lower, "_report") || strings.HasSuffix(lower, "_config") ||
+		strings.HasSuffix(lower, "_profile") || strings.HasSuffix(lower, "_model") ||
+		strings.HasSuffix(lower, "_graph") || strings.HasSuffix(lower, "_schema"):
+		return "object"
+	case strings.HasSuffix(lower, "_count") || strings.HasSuffix(lower, "_score") ||
+		strings.HasSuffix(lower, "_rate") || strings.HasSuffix(lower, "_pct") ||
+		strings.HasSuffix(lower, "_metric") || strings.HasSuffix(lower, "_measure"):
+		return "number"
+	case strings.HasSuffix(lower, "_list") || strings.HasSuffix(lower, "_array") ||
+		strings.HasSuffix(lower, "_set") || strings.HasSuffix(lower, "_batch"):
+		return "array"
+	case strings.HasSuffix(lower, "_flag") || strings.HasSuffix(lower, "_enabled") ||
+		strings.HasSuffix(lower, "_active"):
+		return "boolean"
+	case strings.HasSuffix(lower, "_alert") || strings.HasSuffix(lower, "_message") ||
+		strings.HasSuffix(lower, "_name") || strings.HasSuffix(lower, "_id") ||
+		strings.HasSuffix(lower, "_key") || strings.HasSuffix(lower, "_token"):
+		return "string"
+	default:
+		return "object"
+	}
+}
+
+// deriveFeatureAcceptance derives acceptance criteria for Tier 2 items (features/steps)
+// by finding Tier 3 use cases that depend on them via graph edges.
+func deriveFeatureAcceptance(sf *ScoredFeature, fg *FeatureGraph, ucMeta map[string]*UseCaseMeta) string {
+	key := tupleKey(sf)
+	nodeID, ok := fg.nodeByTuple[key]
+	if !ok {
+		return ""
+	}
+
+	// Find Tier 3 use cases that point to this feature (EdgesTo = incoming edges)
+	edges := fg.Store.EdgesTo(nodeID)
+	var dependents []string
+	seen := make(map[string]bool)
+	for _, e := range edges {
+		if e.EdgeType != EdgeRequires && e.EdgeType != EdgeValidates {
+			continue
+		}
+		dep := fg.tupleByNode[e.SourceID]
+		if dep == nil || dep.AssetType != AssetUseCase {
+			continue
+		}
+		// Use the use case's Problem as the acceptance frame
+		matched := false
+		if ucMeta != nil {
+			for _, ucm := range ucMeta {
+				if ucm.Title == dep.Identifier && ucm.Service == dep.Service && ucm.Problem != "" {
+					if !seen[ucm.Problem] {
+						dependents = append(dependents, ucm.Problem)
+						seen[ucm.Problem] = true
+					}
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched && !seen[dep.Identifier] {
+			dependents = append(dependents, dep.Identifier)
+			seen[dep.Identifier] = true
+		}
+	}
+
+	if len(dependents) == 0 {
+		return ""
+	}
+	return "Enables: " + strings.Join(dependents, "; ")
+}
+
+// invocationPatterns maps verb categories to execution pattern descriptions.
+var invocationPatterns = []struct {
+	verbs   []string
+	pattern string
+}{
+	{[]string{"monitor", "track", "poll", "watch", "observe"}, "polling loop / event listener"},
+	{[]string{"validate", "verify", "check", "audit", "assert"}, "request/response validation"},
+	{[]string{"aggregate", "merge", "join", "combine", "collect"}, "batch aggregation pipeline"},
+	{[]string{"detect", "classify", "score", "analyze", "evaluate"}, "analysis pipeline"},
+	{[]string{"generate", "produce", "emit", "render", "compose"}, "generator / producer"},
+	{[]string{"ingest", "fetch", "extract", "scrape", "import"}, "data ingestion"},
+	{[]string{"store", "persist", "cache", "save", "write"}, "persistence layer"},
+	{[]string{"transform", "enrich", "normalize", "convert", "map"}, "ETL transform"},
+}
+
+// deriveInvocationHint infers an execution pattern for composite tool types
+// (features/steps) from the dominant verb in the tensor cross-section.
+func deriveInvocationHint(sf *ScoredFeature, dc *DiscoveredCoordinate, tensor *Tensor3) string {
+	if tensor == nil || sf == nil {
+		return ""
+	}
+
+	svcIdx := indexMap(tensor.Services)
+	si, ok := svcIdx[sf.Service]
+	if !ok {
+		return ""
+	}
+
+	// Find the dominant verb for this service in the tensor
+	bestVerb := ""
+	bestWeight := 0.0
+	for ai, action := range tensor.Actions {
+		weight := 0.0
+		for oi := 0; oi < tensor.DimO; oi++ {
+			idx := si*tensor.DimA*tensor.DimO + ai*tensor.DimO + oi
+			weight += tensor.Data[idx]
+		}
+		if weight > bestWeight {
+			bestWeight = weight
+			bestVerb = action
+		}
+	}
+
+	if bestVerb == "" {
+		return ""
+	}
+
+	// Match verb to invocation pattern
+	lower := strings.ToLower(bestVerb)
+	for _, ip := range invocationPatterns {
+		for _, v := range ip.verbs {
+			if lower == v || strings.HasPrefix(lower, v) {
+				return ip.pattern
+			}
+		}
+	}
+	return ""
+}
+
+// FeatureToToolSpecWithTensor converts a scored feature into a tool specification,
+// using tensor cross-section as fallback for I/O when heuristic parsing yields empty.
+func FeatureToToolSpecWithTensor(sf *ScoredFeature, fg *FeatureGraph, dc *DiscoveredCoordinate, tensor *Tensor3) ToolSpec {
+	ts := FeatureToToolSpec(sf, fg)
+
+	// Fallback: if heuristic parsing yielded no I/O and tensor is available, derive from tensor
+	if len(ts.Inputs) == 0 && len(ts.Outputs) == 0 && tensor != nil {
+		ts.Inputs, ts.Outputs = deriveIOFromTensor(sf, dc, tensor)
+	}
+
+	// Derive invocation hint for features/steps that lack one
+	if ts.Invocation == "" && (sf.AssetType == AssetFeature || sf.AssetType == AssetStep) {
+		ts.Invocation = deriveInvocationHint(sf, dc, tensor)
+	}
+
+	return ts
+}
+
+// mvpTierLabel returns a human-readable label for a graph hierarchy tier.
+func mvpTierLabel(tier int) string {
+	switch tier {
+	case 0:
+		return "cli/deploy"
+	case 1:
+		return "api/webhook"
+	case 2:
+		return "feature"
+	case 3:
+		return "use_case"
+	default:
+		return fmt.Sprintf("tier_%d", tier)
+	}
 }
 
 // ---- Sort helpers ----

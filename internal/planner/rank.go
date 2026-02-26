@@ -10,7 +10,7 @@ type RankAnalysis struct {
 }
 
 // modeKeys maps mode index to spectrum key.
-var modeKeys = [3]string{"s", "a", "o"}
+var modeKeys = [3]string{"services", "actions", "objects"}
 
 // elbowRank finds the elbow point using the second-derivative method.
 // Returns the number of components to keep (1-based).

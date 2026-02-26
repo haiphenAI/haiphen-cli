@@ -16,6 +16,7 @@ import (
 	"github.com/haiphen/haiphen-cli/internal/planner"
 	"github.com/haiphen/haiphen-cli/internal/report"
 	"github.com/haiphen/haiphen-cli/internal/store"
+	"github.com/haiphen/haiphen-cli/internal/tui"
 	"github.com/haiphen/haiphen-cli/internal/util"
 )
 
@@ -1641,6 +1642,8 @@ func cmdProspectReport(cfg *config.Config, st store.Store) *cobra.Command {
 		compile      bool
 		usePlanner   bool
 		planSchema   string
+		planDir      string
+		offline      bool
 	)
 
 	cmd := &cobra.Command{
@@ -1650,12 +1653,77 @@ func cmdProspectReport(cfg *config.Config, st store.Store) *cobra.Command {
 
 With --planner, inject lagrangian planner sections (Architecture Overview,
 Implementation Workstreams, MVP Roadmap, Tool Coverage) into the report.
+Use --plan-dir to load plan artifacts from a local directory instead of the API.
 
 Requires: Pro plan or higher
 Upgrade: https://haiphen.io/#pricing`,
 		Annotations: map[string]string{"tier": "pro", "gate": "prospect"},
-		Args:        cobra.ExactArgs(1),
+		Args:        cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Offline mode: generate report locally without API
+			if offline {
+				if planDir == "" {
+					return fmt.Errorf("--plan-dir is required with --offline")
+				}
+				entityName := "Report"
+				if len(args) > 0 {
+					entityName = args[0]
+				}
+
+				// Load plan artifacts from plan-dir
+				doc, traj, pctx := loadPlanArtifacts(planDir)
+
+				// Build report context from prospect_context + args
+				rctx := &report.PlanReportContext{EntityName: entityName}
+				if pctx != nil {
+					rctx.Services = pctx.ServiceScores
+					rctx.Findings = pctx.Findings
+					// Extract problem/solution from requirements tags
+					for _, r := range pctx.Requirements {
+						if strings.HasPrefix(r, "[Problem] ") {
+							rctx.Problem = strings.TrimPrefix(r, "[Problem] ")
+						} else if strings.HasPrefix(r, "[Solution] ") {
+							rctx.Solution = strings.TrimPrefix(r, "[Solution] ")
+						}
+					}
+				}
+
+				// Generate plan-focused LaTeX document
+				latex := report.RenderPlanReport(entityName, doc, traj, rctx)
+
+				// Write .tex file
+				outPath := output
+				if outPath == "" {
+					outPath = filepath.Join(planDir, "report.tex")
+				}
+				if err := os.WriteFile(outPath, []byte(latex), 0644); err != nil {
+					return fmt.Errorf("write report: %w", err)
+				}
+				fmt.Printf("Report saved: %s\n", outPath)
+
+				// Optionally compile to PDF
+				if compile {
+					fmt.Println("Compiling LaTeX to PDF...")
+					outDir := filepath.Dir(outPath)
+					if outDir == "" || outDir == "." {
+						outDir, _ = os.Getwd()
+					}
+					if err := report.WriteLogoFile(outDir); err != nil {
+						fmt.Printf("  Warning: could not write logo: %v\n", err)
+					}
+					pdfPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".pdf"
+					_ = util.RunCommand("pdflatex", "-interaction=nonstopmode", "-output-directory="+outDir, outPath)
+					_ = util.RunCommand("pdflatex", "-interaction=nonstopmode", "-output-directory="+outDir, outPath)
+					if _, statErr := os.Stat(pdfPath); statErr != nil {
+						fmt.Println("  pdflatex failed to produce PDF.")
+						fmt.Println("  Install TeX Live (brew install --cask mactex) or compile manually.")
+					} else {
+						fmt.Printf("PDF generated: %s\n", pdfPath)
+					}
+				}
+				return nil
+			}
+
 			token, err := requireToken(st)
 			if err != nil {
 				return err
@@ -1680,7 +1748,13 @@ Upgrade: https://haiphen.io/#pricing`,
 			// Optionally inject planner sections
 			if usePlanner {
 				fmt.Println("Injecting planner sections...")
-				plannerLatex := fetchPlannerSections(cmd, cfg, token, targetID, planSchema)
+				var plannerLatex string
+				if planDir != "" {
+					plannerLatex = loadLocalPlannerSections(planDir)
+				}
+				if plannerLatex == "" {
+					plannerLatex = fetchPlannerSections(cmd, cfg, token, targetID, planSchema)
+				}
 				if plannerLatex != "" {
 					// Insert before \end{document}
 					content := string(data)
@@ -1751,7 +1825,70 @@ Upgrade: https://haiphen.io/#pricing`,
 	cmd.Flags().BoolVar(&compile, "compile", false, "Compile LaTeX to PDF using pdflatex")
 	cmd.Flags().BoolVar(&usePlanner, "planner", false, "Inject lagrangian planner sections into report")
 	cmd.Flags().StringVar(&planSchema, "schema", "finance", "Aggregation schema for planner: default, finance, or minimal")
+	cmd.Flags().StringVar(&planDir, "plan-dir", "", "Local plan artifacts directory (requirements.json, trajectory.json)")
+	cmd.Flags().BoolVar(&offline, "offline", false, "Generate report locally without API (requires --plan-dir)")
 	return cmd
+}
+
+// loadLocalPlannerSections loads plan artifacts from a local directory and renders LaTeX.
+func loadLocalPlannerSections(dir string) string {
+	reqData, err := os.ReadFile(filepath.Join(dir, "requirements.json"))
+	if err != nil {
+		fmt.Printf("  Warning: no requirements.json in %s: %v\n", dir, err)
+		return ""
+	}
+	var doc planner.RequirementsDoc
+	if err := json.Unmarshal(reqData, &doc); err != nil {
+		fmt.Printf("  Warning: invalid requirements.json: %v\n", err)
+		return ""
+	}
+
+	// Load trajectory sidecar if available
+	var traj *planner.TrajectoryData
+	if trajData, err := os.ReadFile(filepath.Join(dir, "trajectory.json")); err == nil {
+		var td planner.TrajectoryData
+		if json.Unmarshal(trajData, &td) == nil {
+			traj = &td
+		}
+	}
+
+	fmt.Printf("  Loaded local plan: %d coordinates, %d requirements\n",
+		len(doc.Coordinates), doc.Provenance.RequirementCount)
+	return report.RequirementsToLaTeX(&doc, traj)
+}
+
+// loadPlanArtifacts loads RequirementsDoc, TrajectoryData, and ProspectContext from a local plan directory.
+func loadPlanArtifacts(dir string) (*planner.RequirementsDoc, *planner.TrajectoryData, *planner.ProspectContext) {
+	reqData, err := os.ReadFile(filepath.Join(dir, "requirements.json"))
+	if err != nil {
+		fmt.Printf("  Warning: no requirements.json in %s: %v\n", dir, err)
+		return nil, nil, nil
+	}
+	var doc planner.RequirementsDoc
+	if err := json.Unmarshal(reqData, &doc); err != nil {
+		fmt.Printf("  Warning: invalid requirements.json: %v\n", dir, err)
+		return nil, nil, nil
+	}
+
+	var traj *planner.TrajectoryData
+	if trajData, err := os.ReadFile(filepath.Join(dir, "trajectory.json")); err == nil {
+		var td planner.TrajectoryData
+		if json.Unmarshal(trajData, &td) == nil {
+			traj = &td
+		}
+	}
+
+	var pctx *planner.ProspectContext
+	if ctxData, err := os.ReadFile(filepath.Join(dir, "prospect_context.json")); err == nil {
+		var pc planner.ProspectContext
+		if json.Unmarshal(ctxData, &pc) == nil {
+			pctx = &pc
+		}
+	}
+
+	fmt.Printf("  Loaded plan: %d coordinates, %d requirements\n",
+		len(doc.Coordinates), doc.Provenance.RequirementCount)
+	return &doc, traj, pctx
 }
 
 // fetchPlannerSections loads investigation plans for a target and renders them as LaTeX.
@@ -1961,32 +2098,101 @@ Use --text for ad-hoc matching, or pass a lead_id to match against a lead's desc
 
 func cmdProspectPlan(cfg *config.Config, st store.Store) *cobra.Command {
 	var (
-		asJSON  bool
-		output  string
-		split   bool
-		schema  string
-		lens    string
-		mission string
+		asJSON   bool
+		output   string
+		split    bool
+		schema   string
+		lens     string
+		mission  string
+		live     bool
+		problem  string
+		solution string
+		entity   string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "plan <investigation_id>",
+		Use:   "plan [investigation_id]",
 		Short: "Run lagrangian planner on investigation findings → requirements",
 		Long: `Pipe investigation results through the full lagrangian solver to generate
 structured requirements with mathematical provenance.
 
 Fetches the investigation from the API, converts findings to mission-like text,
 runs the full pipeline (triples → tensor → Tucker → coordinates → graph → tools → requirements),
-and outputs requirements.md + architecture.md.`,
+and outputs requirements.md + architecture.md.
+
+Use --live for interactive mode: provide problem/solution text directly instead of
+an investigation ID. Ideal for live client meetings with no API dependency.`,
 		Annotations: map[string]string{"tier": "pro", "audit": "1", "gate": "prospect"},
-		Args:        cobra.ExactArgs(1),
+		Args:        cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := requireToken(st)
+			var (
+				ctx             *planner.ProspectContext
+				investigationID string
+				token           string
+			)
+
+			if live {
+				// --- Live mode: collect inputs from flags or TUI prompts ---
+				var err error
+				if entity == "" {
+					entity, err = tui.TextInput("Entity or company name: ")
+					if err != nil {
+						return err
+					}
+				}
+				if problem == "" {
+					problem, err = tui.TextInput("Describe the problem: ")
+					if err != nil {
+						return err
+					}
+				}
+				if solution == "" {
+					solution, err = tui.TextInput("Describe the ideal solution: ")
+					if err != nil {
+						return err
+					}
+				}
+				if problem == "" {
+					return fmt.Errorf("problem description is required")
+				}
+
+				// Load mission.js
+				missionPath := mission
+				if missionPath == "" {
+					missionPath = findMissionFile()
+				}
+				if missionPath == "" {
+					return fmt.Errorf("cannot find mission.js; use --mission to specify path")
+				}
+				services, err := planner.ParseMissionFile(missionPath)
+				if err != nil {
+					return fmt.Errorf("parse mission: %w", err)
+				}
+
+				// Synthesize ProspectContext from text
+				ctx = planner.ProspectContextFromText(entity, problem, solution, services, lens)
+
+				fmt.Printf("Matched %d services from text\n", len(ctx.ServiceScores))
+				for svc, score := range ctx.ServiceScores {
+					fmt.Printf("  %s: %.2f\n", svc, score)
+				}
+
+				// Run pipeline
+				return runPlanPipeline(ctx, services, lens, schema, output, split, asJSON, "", "", cmd, cfg)
+			}
+
+			// --- API mode: require investigation_id ---
+			if len(args) == 0 {
+				return fmt.Errorf("investigation_id is required (use --live for interactive mode)")
+			}
+
+			var err error
+			token, err = requireToken(st)
 			if err != nil {
 				return err
 			}
 
-			investigationID := args[0]
+			investigationID = args[0]
 
 			// Fetch investigation
 			fmt.Printf("Fetching investigation %s...\n", investigationID)
@@ -2040,7 +2246,7 @@ and outputs requirements.md + architecture.md.`,
 			}
 
 			// Build ProspectContext
-			ctx := &planner.ProspectContext{
+			ctx = &planner.ProspectContext{
 				LeadID:          inv.LeadID,
 				EntityName:      inv.EntityName,
 				VulnerabilityID: inv.VulnerabilityID,
@@ -2081,95 +2287,7 @@ and outputs requirements.md + architecture.md.`,
 				return fmt.Errorf("parse mission: %w", err)
 			}
 
-			// Run planner pipeline
-			fmt.Println("Running lagrangian pipeline...")
-			planCfg := planner.ProspectToPlanConfig(ctx, schema)
-			result := planner.RunMissionPipeline(services, lens, planCfg)
-
-			if result == nil {
-				return fmt.Errorf("pipeline produced no result")
-			}
-
-			// Build requirements doc
-			schemaObj := planner.LookupSchema(schema)
-			doc := planner.BuildRequirementsDoc(result, schemaObj)
-
-			fmt.Printf("Coordinates: %d  Requirements: %d\n",
-				len(result.Coordinates), doc.Provenance.RequirementCount)
-
-			if asJSON {
-				b, _ := json.MarshalIndent(doc, "", "  ")
-				fmt.Println(string(b))
-				return nil
-			}
-
-			// Determine output directory
-			outDir := output
-			if outDir == "" {
-				outDir = fmt.Sprintf("investigation_%s", investigationID)
-			}
-
-			if split {
-				if err := os.MkdirAll(outDir, 0755); err != nil {
-					return fmt.Errorf("create output dir: %w", err)
-				}
-
-				// requirements.md
-				reqMD := planner.FormatRequirementsMarkdown(doc, planCfg)
-				if err := os.WriteFile(filepath.Join(outDir, "requirements.md"), []byte(reqMD), 0644); err != nil {
-					return fmt.Errorf("write requirements.md: %w", err)
-				}
-
-				// architecture.md
-				archMD := planner.FormatArchitectureMarkdown(doc, result.FeatureGraphs)
-				if err := os.WriteFile(filepath.Join(outDir, "architecture.md"), []byte(archMD), 0644); err != nil {
-					return fmt.Errorf("write architecture.md: %w", err)
-				}
-
-				// requirements.json
-				reqJSON, _ := json.MarshalIndent(doc, "", "  ")
-				if err := os.WriteFile(filepath.Join(outDir, "requirements.json"), reqJSON, 0644); err != nil {
-					return fmt.Errorf("write requirements.json: %w", err)
-				}
-
-				// spec.json (PlanResult)
-				specJSON, _ := json.MarshalIndent(result, "", "  ")
-				if err := os.WriteFile(filepath.Join(outDir, "spec.json"), specJSON, 0644); err != nil {
-					return fmt.Errorf("write spec.json: %w", err)
-				}
-
-				// prospect_context.json
-				ctxJSON, _ := json.MarshalIndent(ctx, "", "  ")
-				if err := os.WriteFile(filepath.Join(outDir, "prospect_context.json"), ctxJSON, 0644); err != nil {
-					return fmt.Errorf("write prospect_context.json: %w", err)
-				}
-
-				// Per-coordinate markdown
-				for i, coord := range doc.Coordinates {
-					coordFile := fmt.Sprintf("coord_%d_%s.md", i, sanitizeFilename(coord.Name))
-					coordMD := formatCoordinateMarkdown(coord)
-					if err := os.WriteFile(filepath.Join(outDir, coordFile), []byte(coordMD), 0644); err != nil {
-						return fmt.Errorf("write %s: %w", coordFile, err)
-					}
-				}
-
-				fmt.Printf("Output written to %s/\n", outDir)
-			} else {
-				// Print requirements markdown to stdout
-				fmt.Println(planner.FormatRequirementsMarkdown(doc, planCfg))
-			}
-
-			// Also store plan via API if possible
-			planPayload := map[string]interface{}{
-				"investigation_id": investigationID,
-				"schema":           schema,
-				"coordinates_count": len(result.Coordinates),
-				"requirements_count": doc.Provenance.RequirementCount,
-			}
-			_, _ = util.ServicePost(cmd.Context(), cfg.APIOrigin,
-				"/v1/prospect/investigations/"+investigationID+"/plan", token, planPayload)
-
-			return nil
+			return runPlanPipeline(ctx, services, lens, schema, output, split, asJSON, investigationID, token, cmd, cfg)
 		},
 	}
 
@@ -2179,7 +2297,134 @@ and outputs requirements.md + architecture.md.`,
 	cmd.Flags().StringVar(&schema, "schema", "finance", "Aggregation schema: default, finance, or minimal")
 	cmd.Flags().StringVar(&lens, "lens", "finance", "Mission lens: tech or finance")
 	cmd.Flags().StringVar(&mission, "mission", "", "Path to mission.js (auto-detect if omitted)")
+	cmd.Flags().BoolVar(&live, "live", false, "Interactive mode — provide problem/solution text instead of investigation ID")
+	cmd.Flags().StringVar(&problem, "problem", "", "Problem description (used with --live)")
+	cmd.Flags().StringVar(&solution, "solution", "", "Solution description (used with --live)")
+	cmd.Flags().StringVar(&entity, "entity", "", "Entity/company name for report context (used with --live)")
 	return cmd
+}
+
+// runPlanPipeline runs the lagrangian planner and writes output artifacts.
+// Shared by both --live and API-backed paths. If investigationID is non-empty,
+// the plan is also stored via the API.
+func runPlanPipeline(
+	ctx *planner.ProspectContext,
+	services []planner.MissionService,
+	lens, schema, output string,
+	split, asJSON bool,
+	investigationID, token string,
+	cmd *cobra.Command,
+	cfg *config.Config,
+) error {
+	fmt.Println("Running lagrangian pipeline...")
+	planCfg := planner.ProspectToPlanConfig(ctx, schema)
+	result := planner.RunMissionPipeline(services, lens, planCfg)
+
+	if result == nil {
+		return fmt.Errorf("pipeline produced no result")
+	}
+
+	// Build requirements doc
+	schemaObj := planner.LookupSchema(schema)
+	doc := planner.BuildRequirementsDoc(result, schemaObj)
+
+	// Re-score requirements by investigation service relevance
+	doc = planner.FilterRequirementsByInvestigation(doc, ctx)
+	quality := planner.ComputePlanQuality(doc, ctx, 1.0)
+	fmt.Printf("Quality: congruence=%.2f coverage=%.2f specificity=%.2f\n",
+		quality.CongruenceScore, quality.CoordinateCoverage, quality.RequirementSpecificity)
+
+	fmt.Printf("Coordinates: %d  Requirements: %d\n",
+		len(result.Coordinates), doc.Provenance.RequirementCount)
+
+	if asJSON {
+		b, _ := json.MarshalIndent(doc, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+
+	// Determine output directory
+	outDir := output
+	if outDir == "" {
+		if investigationID != "" {
+			outDir = fmt.Sprintf("investigation_%s", investigationID)
+		} else {
+			outDir = fmt.Sprintf("plan_%s", sanitizeFilename(ctx.EntityName))
+		}
+	}
+
+	if split {
+		if err := os.MkdirAll(outDir, 0755); err != nil {
+			return fmt.Errorf("create output dir: %w", err)
+		}
+
+		// requirements.md
+		reqMD := planner.FormatRequirementsMarkdown(doc, planCfg)
+		if err := os.WriteFile(filepath.Join(outDir, "requirements.md"), []byte(reqMD), 0644); err != nil {
+			return fmt.Errorf("write requirements.md: %w", err)
+		}
+
+		// architecture.md
+		archMD := planner.FormatArchitectureMarkdown(doc, result.FeatureGraphs)
+		if err := os.WriteFile(filepath.Join(outDir, "architecture.md"), []byte(archMD), 0644); err != nil {
+			return fmt.Errorf("write architecture.md: %w", err)
+		}
+
+		// requirements.json
+		reqJSON, _ := json.MarshalIndent(doc, "", "  ")
+		if err := os.WriteFile(filepath.Join(outDir, "requirements.json"), reqJSON, 0644); err != nil {
+			return fmt.Errorf("write requirements.json: %w", err)
+		}
+
+		// trajectory.json sidecar (BVP solver data)
+		if result.Trajectory != nil {
+			td := planner.TrajectoryResultToData(result.Trajectory, result.Coordinates)
+			trajJSON, _ := json.MarshalIndent(td, "", "  ")
+			_ = os.WriteFile(filepath.Join(outDir, "trajectory.json"), trajJSON, 0644)
+		}
+
+		// spec.json (PlanResult)
+		specJSON, _ := json.MarshalIndent(result, "", "  ")
+		if err := os.WriteFile(filepath.Join(outDir, "spec.json"), specJSON, 0644); err != nil {
+			return fmt.Errorf("write spec.json: %w", err)
+		}
+
+		// prospect_context.json
+		ctxJSON, _ := json.MarshalIndent(ctx, "", "  ")
+		if err := os.WriteFile(filepath.Join(outDir, "prospect_context.json"), ctxJSON, 0644); err != nil {
+			return fmt.Errorf("write prospect_context.json: %w", err)
+		}
+
+		// Per-coordinate markdown
+		for i, coord := range doc.Coordinates {
+			coordFile := fmt.Sprintf("coord_%d_%s.md", i, sanitizeFilename(coord.Name))
+			coordMD := formatCoordinateMarkdown(coord)
+			if err := os.WriteFile(filepath.Join(outDir, coordFile), []byte(coordMD), 0644); err != nil {
+				return fmt.Errorf("write %s: %w", coordFile, err)
+			}
+		}
+
+		fmt.Printf("Output written to %s/\n", outDir)
+	} else {
+		// Print requirements markdown to stdout
+		fmt.Println(planner.FormatRequirementsMarkdown(doc, planCfg))
+	}
+
+	// Store plan via API if we have an investigation ID
+	if investigationID != "" && token != "" {
+		reqJSONBytes, _ := json.Marshal(doc)
+		planPayload := map[string]interface{}{
+			"investigation_id":   investigationID,
+			"schema":             schema,
+			"coordinates_count":  len(result.Coordinates),
+			"requirements_count": doc.Provenance.RequirementCount,
+			"requirements_json":  string(reqJSONBytes),
+		}
+		_, _ = util.ServicePost(cmd.Context(), cfg.APIOrigin,
+			"/v1/prospect/investigations/"+investigationID+"/plan", token, planPayload)
+	}
+
+	return nil
 }
 
 // sanitizeFilename replaces non-alphanumeric chars with underscores.

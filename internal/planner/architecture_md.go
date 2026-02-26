@@ -15,7 +15,7 @@ import (
 //
 // When graphs is non-nil, full edge information (requires/enables/extends/validates)
 // is rendered. When nil, falls back to DependsOn from ToolSpec in the RequirementsDoc.
-func FormatArchitectureMarkdown(doc *RequirementsDoc, graphs map[string]*FeatureGraph) string {
+func FormatArchitectureMarkdown(doc *RequirementsDoc, graphs map[string]*FeatureGraph, couplings ...[]CouplingSpec) string {
 	if doc == nil {
 		return ""
 	}
@@ -36,7 +36,11 @@ func FormatArchitectureMarkdown(doc *RequirementsDoc, graphs map[string]*Feature
 		doc.Metadata.GeneratedAt)
 
 	// ---- System Overview (cross-coordinate map) ----
-	writeSystemOverview(&b, doc)
+	var cpls []CouplingSpec
+	if len(couplings) > 0 {
+		cpls = couplings[0]
+	}
+	writeSystemOverview(&b, doc, cpls)
 
 	// ---- Per-Coordinate Feature DAGs ----
 	for i, cr := range doc.Coordinates {
@@ -63,7 +67,7 @@ func FormatArchitectureMarkdown(doc *RequirementsDoc, graphs map[string]*Feature
 
 // writeSystemOverview renders a top-level Mermaid diagram showing all coordinates
 // and their relative mass/damping as a system map.
-func writeSystemOverview(b *strings.Builder, doc *RequirementsDoc) {
+func writeSystemOverview(b *strings.Builder, doc *RequirementsDoc, couplings []CouplingSpec) {
 	if len(doc.Coordinates) == 0 {
 		return
 	}
@@ -90,6 +94,26 @@ func writeSystemOverview(b *strings.Builder, doc *RequirementsDoc) {
 		from := mermaidID("coord", ce.from)
 		to := mermaidID("coord", ce.to)
 		fmt.Fprintf(b, "    %s -.->|%s| %s\n", from, ce.label, to)
+	}
+
+	// Coupling edges with shared objects from Tucker tensor
+	couplingRendered := make(map[string]bool)
+	for _, c := range couplings {
+		if len(c.Coordinates) < 2 || len(c.SharedObjects) == 0 {
+			continue
+		}
+		key := c.Coordinates[0] + "|" + c.Coordinates[1]
+		if couplingRendered[key] {
+			continue
+		}
+		couplingRendered[key] = true
+		from := mermaidID("coord", c.Coordinates[0])
+		to := mermaidID("coord", c.Coordinates[1])
+		label := strings.Join(c.SharedObjects, ", ")
+		if len(label) > 40 {
+			label = label[:37] + "..."
+		}
+		fmt.Fprintf(b, "    %s <-.->|%s| %s\n", from, label, to)
 	}
 
 	// Style

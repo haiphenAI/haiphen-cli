@@ -2,6 +2,7 @@ package planner
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -55,6 +56,11 @@ func FormatRequirementsMarkdown(doc *RequirementsDoc, config ...PlanConfig) stri
 	// ---- Shared Prerequisites (cross-coordinate dependencies) ----
 	if cfg.AllowSharedPrereqs {
 		writeSharedPrereqs(&b, doc)
+	}
+
+	// ---- Interface Contracts (shared objects from Tucker tensor) ----
+	if len(doc.Couplings) > 0 {
+		writeInterfaceContracts(&b, doc.Couplings)
 	}
 
 	// ---- Per-Coordinate Sections ----
@@ -228,6 +234,33 @@ func writeRequirementItems(b *strings.Builder, items []RequirementItem) {
 				}
 			}
 
+			// Solution approach
+			if tier == 3 && item.Solution != "" {
+				fmt.Fprintf(b, "  - **Solution**: %s\n", item.Solution)
+			}
+
+			// MVP composition
+			if tier == 3 && len(item.MVPComposition) > 0 {
+				var parts []string
+				for label, count := range item.MVPComposition {
+					parts = append(parts, fmt.Sprintf("%d %s", count, label))
+				}
+				sort.Strings(parts)
+				fmt.Fprintf(b, "  - MVP scope: %s\n", strings.Join(parts, ", "))
+			}
+
+			// Integration contracts
+			if len(item.IntegrationObjects) > 0 {
+				fmt.Fprintf(b, "  - Integration contracts: `%s`\n",
+					strings.Join(item.IntegrationObjects, "`, `"))
+			}
+
+			// Effort signal
+			if item.EffortSignal != nil {
+				fmt.Fprintf(b, "  - Effort: mass=%.2f, peak force=%.1f\n",
+					item.EffortSignal.Mass, item.EffortSignal.Force)
+			}
+
 			// Acceptance criteria
 			if item.AcceptanceCriteria != "" {
 				fmt.Fprintf(b, "  - **Acceptance**: %s\n", item.AcceptanceCriteria)
@@ -240,43 +273,40 @@ func writeRequirementItems(b *strings.Builder, items []RequirementItem) {
 	}
 }
 
-// writeItemInputsOutputs renders input/output params for a requirement item
-// by looking at the provenance tool ref info. We check the item description
-// for hints about the tool type to render appropriate params.
+// writeItemInputsOutputs renders input/output/invocation/category for any
+// requirement item. I/O is sourced from RequirementItem.Inputs/Outputs
+// (populated by ToolSpec → RequirementItem threading in BuildRequirementsDoc).
 func writeItemInputsOutputs(b *strings.Builder, item RequirementItem) {
-	// For CLI items, extract --flags from title
-	if item.AssetType == string(AssetCLICommand) {
-		params := parseCLIParams(item.Title)
-		if len(params) > 0 {
-			var names []string
-			for _, p := range params {
-				names = append(names, fmt.Sprintf("`--%s` (%s)", p.Name, p.Type))
-			}
-			fmt.Fprintf(b, "  - Inputs: %s\n", strings.Join(names, ", "))
-		}
+	// Category context
+	if item.Category != "" {
+		fmt.Fprintf(b, "  - Category: %s\n", item.Category)
 	}
 
-	// For API items, use typed params from curl body if available
-	if item.AssetType == string(AssetAPIEndpoint) {
-		inputs, outputs := parseAPIParams(item.Description)
-		if len(inputs) > 0 {
-			var names []string
-			for _, p := range inputs {
-				req := ""
-				if p.Required {
-					req = ", required"
-				}
-				names = append(names, fmt.Sprintf("`%s` (%s%s)", p.Name, p.Type, req))
+	// Invocation hint
+	if item.Invocation != "" {
+		fmt.Fprintf(b, "  - Invocation: `%s`\n", item.Invocation)
+	}
+
+	// Inputs
+	if len(item.Inputs) > 0 {
+		var names []string
+		for _, p := range item.Inputs {
+			req := ""
+			if p.Required {
+				req = ", required"
 			}
-			fmt.Fprintf(b, "  - Inputs: %s\n", strings.Join(names, ", "))
+			names = append(names, fmt.Sprintf("`%s` (%s%s)", p.Name, p.Type, req))
 		}
-		if len(outputs) > 0 {
-			var names []string
-			for _, p := range outputs {
-				names = append(names, fmt.Sprintf("`%s` (%s)", p.Name, p.Type))
-			}
-			fmt.Fprintf(b, "  - Outputs: %s\n", strings.Join(names, ", "))
+		fmt.Fprintf(b, "  - Inputs: %s\n", strings.Join(names, ", "))
+	}
+
+	// Outputs
+	if len(item.Outputs) > 0 {
+		var names []string
+		for _, p := range item.Outputs {
+			names = append(names, fmt.Sprintf("`%s` (%s)", p.Name, p.Type))
 		}
+		fmt.Fprintf(b, "  - Outputs: %s\n", strings.Join(names, ", "))
 	}
 }
 
@@ -393,6 +423,32 @@ func writeItemProvenance(b *strings.Builder, items []RequirementItem) {
 		}
 		fmt.Fprintf(b, "\n")
 	}
+}
+
+// writeInterfaceContracts renders shared objects between coordinate couplings.
+func writeInterfaceContracts(b *strings.Builder, couplings []CouplingSpec) {
+	// Filter to couplings that have SharedObjects
+	var withObjects []CouplingSpec
+	for _, c := range couplings {
+		if len(c.SharedObjects) > 0 && len(c.Coordinates) >= 2 {
+			withObjects = append(withObjects, c)
+		}
+	}
+	if len(withObjects) == 0 {
+		return
+	}
+
+	fmt.Fprintf(b, "## Interface Contracts\n\n")
+	fmt.Fprintf(b, "_Shared data objects coupling workstreams — derived from Tucker core tensor._\n\n")
+
+	for _, c := range withObjects {
+		fmt.Fprintf(b, "- **%s** ↔ **%s** (strength=%.1f)\n",
+			c.Coordinates[0], c.Coordinates[1], c.Strength)
+		for _, obj := range c.SharedObjects {
+			fmt.Fprintf(b, "  - `%s`\n", obj)
+		}
+	}
+	fmt.Fprintf(b, "\n")
 }
 
 // writeSharedPrereqs renders a section listing cross-coordinate dangling dependencies.

@@ -360,3 +360,61 @@ func MergeTripleSets(a, b *TripleSet) *TripleSet {
 	merged.computeDimensions()
 	return merged
 }
+
+// genericStructuredVerbs are verbs that appear in almost every service's
+// structured output (CLI deploy, webhook emit, fallback "run"/"call"/"implement").
+// Including these in the tensor homogenizes service action profiles, collapsing
+// Tucker HOSVD to 1-2 coordinates.
+var genericStructuredVerbs = map[string]bool{
+	"deploy":    true,
+	"emit":      true,
+	"run":       true,
+	"call":      true,
+	"implement": true,
+}
+
+// FilterDifferentiatedStructured returns a new TripleSet containing only
+// structured triples whose verb is NOT in the generic blocklist AND has
+// a recognized embedding (in verbVectors, verbCanon, or BestCanon > 0.5).
+// Returns nil if no triples pass the filter or input is nil.
+func FilterDifferentiatedStructured(structured *TripleSet) *TripleSet {
+	if structured == nil || len(structured.Triples) == 0 {
+		return nil
+	}
+
+	verbs := NewPrecomputedVerbEmbeddings()
+	var kept []Triple
+
+	for _, t := range structured.Triples {
+		verb := strings.ToLower(t.Action)
+
+		// Block generic verbs
+		if genericStructuredVerbs[verb] {
+			continue
+		}
+
+		// Accept if verb is in embedding table or canon map
+		if _, ok := verbVectors[verb]; ok {
+			kept = append(kept, t)
+			continue
+		}
+		if _, ok := verbCanon[verb]; ok {
+			kept = append(kept, t)
+			continue
+		}
+
+		// Accept if verb has a good canonical match via embeddings
+		if _, sim := verbs.BestCanon(verb, 0.5); sim > 0 {
+			kept = append(kept, t)
+			continue
+		}
+	}
+
+	if len(kept) == 0 {
+		return nil
+	}
+
+	result := &TripleSet{Triples: kept}
+	result.computeDimensions()
+	return result
+}

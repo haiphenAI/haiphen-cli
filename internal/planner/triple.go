@@ -276,6 +276,58 @@ func (ts *TripleSet) computeDimensions() {
 	ts.Actions = sortedKeys(actSet)
 }
 
+// stopwordPrefixes are leading noise words stripped from object names.
+// Includes articles, prepositions, possessives, and common filler words.
+var stopwordPrefixes = []string{
+	"the_", "a_", "an_", "this_", "all_", "each_", "every_",
+	"for_", "in_", "with_", "across_", "by_", "on_", "at_",
+	"of_", "to_", "from_", "into_", "your_", "our_", "their_",
+	"that_", "which_", "and_", "or_", "are_", "is_",
+}
+
+// normalizeObjects cleans up triple objects to remove sentence fragments:
+// 1. Strip leading stopwords (articles, prepositions, possessives)
+// 2. Truncate to last 3 underscore tokens
+// 3. Re-strip leading stopwords exposed by truncation
+// Evidence strings are preserved — raw text stays in Triple.Evidence.
+func normalizeObjects(ts *TripleSet) {
+	normalizeOne := func(s string) string {
+		if s == "" {
+			return s
+		}
+		// Strip leading stopwords (two passes — second catches post-truncation exposure)
+		for pass := 0; pass < 2; pass++ {
+			changed := true
+			for changed {
+				changed = false
+				for _, sw := range stopwordPrefixes {
+					if strings.HasPrefix(s, sw) {
+						trimmed := strings.TrimPrefix(s, sw)
+						if trimmed != "" {
+							s = trimmed
+							changed = true
+						}
+					}
+				}
+			}
+			// Truncate to last 3 underscore tokens (only on first pass)
+			if pass == 0 {
+				parts := strings.Split(s, "_")
+				if len(parts) > 3 {
+					s = strings.Join(parts[len(parts)-3:], "_")
+				}
+			}
+		}
+		return s
+	}
+
+	for i := range ts.Triples {
+		ts.Triples[i].Input = normalizeOne(ts.Triples[i].Input)
+		ts.Triples[i].Output = normalizeOne(ts.Triples[i].Output)
+	}
+	ts.computeDimensions()
+}
+
 func sortedKeys(m map[string]bool) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {

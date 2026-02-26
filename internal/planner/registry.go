@@ -361,6 +361,84 @@ func AssignFeaturesExclusively(coordFeatures map[string]*CoordinateFeatures) {
 		coordCounts[candidates[bestIdx].coordKey]++
 	}
 
+	// Rebalancing pass: if any coord has more than maxRatio× the mean,
+	// redistribute its lowest-scoring excess items to their second-best coord.
+	totalAssigned := 0
+	for _, c := range coordCounts {
+		totalAssigned += c
+	}
+	meanCount := float64(totalAssigned) / float64(len(coordFeatures))
+	maxRatio := 1.5
+	cap := int(math.Ceil(meanCount * maxRatio))
+	if cap < 3 {
+		cap = 3
+	}
+
+	// Build second-best lookup for redistribution
+	secondBest := make(map[string]string) // tupleKey → second-best coordKey
+	for tupleKey, candidates := range tupleMap {
+		if len(candidates) <= 1 {
+			continue
+		}
+		bestKey := assigned[tupleKey]
+		bestScore := -1.0
+		for _, c := range candidates {
+			if c.coordKey != bestKey {
+				if c.sf.Score > bestScore {
+					bestScore = c.sf.Score
+					secondBest[tupleKey] = c.coordKey
+				}
+			}
+		}
+	}
+
+	// Iteratively move lowest-scoring items from oversaturated coords
+	for pass := 0; pass < 3; pass++ {
+		moved := false
+		for coordKey := range coordFeatures {
+			if coordCounts[coordKey] <= cap {
+				continue
+			}
+			// Collect tuples assigned to this coord, sorted by score ascending
+			type tupleScore struct {
+				key   string
+				score float64
+			}
+			var items []tupleScore
+			for tk, ck := range assigned {
+				if ck == coordKey {
+					// Find the score
+					for _, cands := range tupleMap[tk] {
+						if cands.coordKey == coordKey {
+							items = append(items, tupleScore{tk, cands.sf.Score})
+							break
+						}
+					}
+				}
+			}
+			sort.Slice(items, func(i, j int) bool {
+				return items[i].score < items[j].score
+			})
+			// Move lowest-scoring items until at cap
+			for _, item := range items {
+				if coordCounts[coordKey] <= cap {
+					break
+				}
+				alt, ok := secondBest[item.key]
+				if !ok || coordCounts[alt] >= cap {
+					continue
+				}
+				assigned[item.key] = alt
+				coordCounts[coordKey]--
+				coordCounts[alt]++
+				moved = true
+			}
+		}
+		if !moved {
+			break
+		}
+	}
+
 	// Rebuild Scored and ByType for each coord
 	for coordKey, cf := range coordFeatures {
 		var kept []ScoredFeature

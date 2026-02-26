@@ -55,6 +55,7 @@ var verbVectors = map[string][]float64{
 	"scrape":   {0.36, 0.24, -0.26, 0.48, -0.17, 0.28, -0.27, 0.20, 0.03, -0.22, 0.33, -0.10, 0.24, -0.16, 0.11, -0.15},
 	"capture":  {0.35, 0.25, -0.25, 0.47, -0.19, 0.27, -0.29, 0.23, 0.01, -0.20, 0.31, -0.12, 0.26, -0.18, 0.13, -0.13},
 	"scan":     {0.37, 0.22, -0.28, 0.50, -0.16, 0.29, -0.26, 0.19, 0.04, -0.23, 0.34, -0.09, 0.23, -0.15, 0.10, -0.16},
+	"trace":    {0.29, 0.27, -0.16, 0.42, -0.12, 0.30, -0.26, 0.27, -0.03, -0.09, 0.26, -0.05, 0.30, -0.17, 0.18, -0.13},
 
 	// Canonical group: transform
 	"analyze":   {-0.15, 0.45, 0.38, -0.12, 0.52, -0.20, 0.30, -0.08, 0.25, 0.18, -0.22, 0.40, -0.10, 0.35, -0.28, 0.15},
@@ -85,6 +86,7 @@ var verbVectors = map[string][]float64{
 	"tag":       {0.13, 0.29, 0.18, 0.25, 0.17, 0.48, -0.07, 0.35, -0.18, 0.33, 0.09, 0.22, 0.45, -0.05, 0.32, -0.21},
 	"supplement":{0.10, 0.32, 0.15, 0.28, 0.20, 0.45, -0.10, 0.38, -0.15, 0.30, 0.12, 0.25, 0.42, -0.08, 0.35, -0.18},
 	"decorate":  {0.12, 0.30, 0.17, 0.26, 0.18, 0.47, -0.08, 0.36, -0.17, 0.32, 0.10, 0.23, 0.44, -0.06, 0.33, -0.20},
+	"implement": {0.01, 0.21, 0.14, 0.30, 0.17, 0.24, -0.02, 0.32, -0.20, 0.34, 0.16, 0.17, 0.38, -0.10, 0.21, -0.01},
 
 	// Canonical group: aggregate
 	"aggregate": {0.25, -0.10, 0.42, 0.15, -0.28, 0.08, 0.50, -0.18, 0.35, -0.05, 0.22, -0.30, 0.12, 0.45, 0.02, 0.38},
@@ -128,9 +130,9 @@ var canonVerbs = []string{"acquire", "transform", "enrich", "aggregate", "persis
 // Used for computing canonical centroids. Verbs without vectors are handled
 // by the hard-map fallback in CompressTriplesSoft.
 var canonMembers = map[string][]string{
-	"acquire":   {"extract", "fetch", "ingest", "load", "collect", "detect", "capture", "scan", "pull", "receive", "retrieve", "scrape", "read"},
+	"acquire":   {"extract", "fetch", "ingest", "load", "collect", "detect", "capture", "scan", "trace", "pull", "receive", "retrieve", "scrape", "read"},
 	"transform": {"analyze", "compute", "score", "evaluate", "correlate", "assess", "classify", "validate", "process", "parse", "filter", "normalize"},
-	"enrich":    {"enrich", "map", "annotate", "augment", "label", "tag"},
+	"enrich":    {"enrich", "map", "annotate", "augment", "label", "tag", "implement"},
 	"aggregate": {"aggregate", "combine", "merge", "join", "consolidate", "sum", "accumulate"},
 	"persist":   {"store", "save", "write", "persist", "cache", "archive", "log", "record", "export"},
 	"deliver":   {"deliver", "generate", "emit", "deploy", "report", "send", "publish", "notify", "dispatch", "serve", "stream"},

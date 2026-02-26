@@ -39,7 +39,28 @@ func TestMetricScoreVariance_Flat(t *testing.T) {
 	if m.Score > 0.1 {
 		t.Errorf("expected low score for flat scores, got %.4f", m.Score)
 	}
-	// Should emit enrichment correction
+	// With enrichment enabled by default, the enrichment.enabled correction
+	// is NOT emitted (it's only suggested when enrichment is off).
+	// Verify that flat scores still produce a low metric score regardless.
+	t.Logf("Score=%.4f, corrections=%d", m.Score, len(m.Corrections))
+}
+
+func TestMetricScoreVariance_Flat_EnrichmentDisabled(t *testing.T) {
+	doc := &RequirementsDoc{
+		Coordinates: []CoordinateRequirement{
+			{Name: "a", Items: []RequirementItem{
+				{ID: "1", Score: 0.5}, {ID: "2", Score: 0.5}, {ID: "3", Score: 0.5},
+			}},
+		},
+	}
+	cc := DefaultCongruenceConfig()
+	cfg := DefaultPlanConfig()
+	cfg.Enrichment.Enabled = false
+	m := metricScoreVariance(doc, nil, cfg, cc)
+	if m.Score > 0.1 {
+		t.Errorf("expected low score for flat scores, got %.4f", m.Score)
+	}
+	// Should emit enrichment correction when enrichment is disabled
 	hasEnrichment := false
 	for _, c := range m.Corrections {
 		if c.Parameter == "enrichment.enabled" {
@@ -47,7 +68,7 @@ func TestMetricScoreVariance_Flat(t *testing.T) {
 		}
 	}
 	if !hasEnrichment {
-		t.Error("expected enrichment.enabled correction for flat scores")
+		t.Error("expected enrichment.enabled correction for flat scores when enrichment disabled")
 	}
 }
 

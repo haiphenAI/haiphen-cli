@@ -39,19 +39,20 @@ func cmdPlan(cfg *config.Config, st store.Store) *cobra.Command {
 
 func cmdPlanExtract(cfg *config.Config, st store.Store) *cobra.Command {
 	var (
-		inputFile      string
-		inlineText     string
-		outputFile     string
-		asJSON         bool
-		problemName    string
-		discoveryMode  string
-		format         string // "text" (default) or "mission"
-		lens           string // "tech" (default) or "finance"
-		enrichment     bool
-		structured     bool
-		basisDiscovery bool
-		congruenceLoop int
-		qualityMetrics bool
+		inputFile        string
+		inlineText       string
+		outputFile       string
+		asJSON           bool
+		problemName      string
+		discoveryMode    string
+		format           string // "text" (default) or "mission"
+		lens             string // "tech" (default) or "finance"
+		noEnrichment     bool
+		noStructured     bool
+		noBasisDiscovery bool
+		noSpread         bool
+		congruenceLoop   int
+		qualityMetrics   bool
 	)
 
 	cmd := &cobra.Command{
@@ -84,35 +85,24 @@ compatible with the Lagrangian solver.`,
 				return fmt.Errorf("invalid --discovery-mode %q: must be service, tucker, or auto", discoveryMode)
 			}
 
-			// Enrichment (TF-IDF + embeddings)
-			if enrichment {
-				planCfg.Enrichment = planner.DefaultEnrichmentConfig()
-				planCfg.Enrichment.Enabled = true
+			// Opt-out flags: enrichment and basis discovery are ON by default
+			if noEnrichment {
+				planCfg.Enrichment.Enabled = false
 			}
-
-			// Structured use-case-first extraction
-			if structured {
-				planCfg.StructuredExtraction = planner.DefaultStructuredExtractionConfig()
-				planCfg.StructuredExtraction.Enabled = true
+			if noStructured {
+				planCfg.StructuredExtraction.Enabled = false
 			}
-
-			// Data-driven basis discovery (implies enrichment + structured)
-			if basisDiscovery {
-				planCfg.BasisDiscovery = planner.DefaultBasisDiscoveryConfig()
-				planCfg.BasisDiscovery.Enabled = true
-				if !planCfg.Enrichment.Enabled {
-					planCfg.Enrichment = planner.DefaultEnrichmentConfig()
-					planCfg.Enrichment.Enabled = true
-				}
-				if !planCfg.StructuredExtraction.Enabled {
-					planCfg.StructuredExtraction = planner.DefaultStructuredExtractionConfig()
-					planCfg.StructuredExtraction.Enabled = true
-				}
+			if noBasisDiscovery {
+				planCfg.BasisDiscovery.Enabled = false
+			}
+			if noSpread {
+				planCfg.TensorSpread.Enabled = false
 			}
 
 			var result *planner.PlanResult
 
-			if format == "mission" {
+			switch format {
+			case "mission":
 				// Mission.js structured ingestion
 				if inputFile == "" {
 					return fmt.Errorf("--format mission requires --input <path/to/mission.js>")
@@ -159,7 +149,30 @@ compatible with the Lagrangian solver.`,
 				}
 
 				result = planner.RunMissionPipeline(services, lens, planCfg)
-			} else {
+
+			case "manifest":
+				// Universal problem manifest ingestion
+				if inputFile == "" {
+					return fmt.Errorf("--format manifest requires --input <path/to/manifest.json>")
+				}
+				manifest, err := planner.ParseManifestFile(inputFile)
+				if err != nil {
+					return fmt.Errorf("parse manifest: %w", err)
+				}
+				// Apply CLI config overrides to manifest
+				if manifest.Config == nil {
+					manifest.Config = &planCfg
+				}
+				if problemName != "" {
+					manifest.Name = problemName
+				}
+				var mErr error
+				result, mErr = planner.RunManifestPipeline(manifest)
+				if mErr != nil {
+					return fmt.Errorf("manifest pipeline: %w", mErr)
+				}
+
+			default:
 				// Text-based extraction (default)
 				var text string
 				switch {
@@ -237,6 +250,18 @@ compatible with the Lagrangian solver.`,
 					if wErr := os.WriteFile(basisFile, basisData, 0644); wErr == nil {
 						fmt.Fprintf(os.Stderr, "Basis discovery written to %s (%d verb clusters, %d object clusters)\n",
 							basisFile, len(result.DiscoveredBasis.VerbClusters), len(result.DiscoveredBasis.ObjectClusters))
+					}
+				}
+			}
+
+			// Write trajectory sidecar if available
+			if outputFile != "" && result.Trajectory != nil {
+				trajFile := strings.TrimSuffix(outputFile, filepath.Ext(outputFile)) + "_trajectory.json"
+				td := planner.TrajectoryResultToData(result.Trajectory, result.Coordinates)
+				if trajData, tErr := json.MarshalIndent(td, "", "  "); tErr == nil {
+					if wErr := os.WriteFile(trajFile, trajData, 0644); wErr == nil {
+						fmt.Fprintf(os.Stderr, "Trajectory written to %s (converged=%v, action=%.4f)\n",
+							trajFile, result.Trajectory.Converged, result.Trajectory.ClassicalAction)
 					}
 				}
 			}
@@ -329,17 +354,18 @@ compatible with the Lagrangian solver.`,
 		},
 	}
 
-	cmd.Flags().StringVar(&inputFile, "input", "", "Input use case text file (or mission.js for --format mission)")
+	cmd.Flags().StringVar(&inputFile, "input", "", "Input file: text, mission.js (--format mission), or manifest.json (--format manifest)")
 	cmd.Flags().StringVar(&inlineText, "text", "", "Inline use case text")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Output ProblemSpec JSON file")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print ProblemSpec JSON to stdout")
 	cmd.Flags().StringVar(&problemName, "name", "", "Problem name (default: input filename)")
 	cmd.Flags().StringVar(&discoveryMode, "discovery-mode", "auto", "Coordinate discovery mode: service, tucker, auto")
-	cmd.Flags().StringVar(&format, "format", "text", "Input format: text or mission")
+	cmd.Flags().StringVar(&format, "format", "text", "Input format: text, mission, or manifest")
 	cmd.Flags().StringVar(&lens, "lens", "tech", "Lens for mission format: tech or finance")
-	cmd.Flags().BoolVar(&enrichment, "enrichment", false, "Enable TF-IDF + embedding enrichment pipeline")
-	cmd.Flags().BoolVar(&structured, "structured", false, "Enable structured use-case-first extraction (bypasses regex for typed mission.js fields)")
-	cmd.Flags().BoolVar(&basisDiscovery, "basis-discovery", false, "Enable data-driven verb/object basis discovery (implies --enrichment --structured)")
+	cmd.Flags().BoolVar(&noEnrichment, "no-enrichment", false, "Disable TF-IDF + embedding enrichment pipeline (enabled by default)")
+	cmd.Flags().BoolVar(&noStructured, "no-structured", false, "Disable structured use-case-first extraction (enabled by default)")
+	cmd.Flags().BoolVar(&noBasisDiscovery, "no-basis-discovery", false, "Disable data-driven verb/object basis discovery (enabled by default)")
+	cmd.Flags().BoolVar(&noSpread, "no-spread", false, "Disable tensor confidence spreading (enabled by default)")
 	cmd.Flags().IntVar(&congruenceLoop, "congruence-loop", 0, "Run congruence correction loop for N iterations (0=disabled)")
 	cmd.Flags().BoolVar(&qualityMetrics, "quality-metrics", false, "Compute and write quality metrics sidecar (_quality.json)")
 	return cmd
@@ -351,43 +377,73 @@ func cmdPlanSolve(cfg *config.Config, st store.Store) *cobra.Command {
 	var (
 		specFile   string
 		outputFile string
-		plotFile   string
-		solverDir  string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "solve",
-		Short: "Solve a ProblemSpec → trajectory via Lagrangian solver",
-		Long: `Calls the Python Lagrangian solver (direct transcription with SLSQP)
-on a ProblemSpec JSON file and outputs the phased trajectory.`,
+		Short: "Solve a ProblemSpec → trajectory via Go-native BVP solver",
+		Long: `Solves the dissipative equations of motion (m q̈ + b q̇ = -∂V/∂q)
+using Newton's method on the discretized BVP. No Python dependency required.
+
+Reads a ProblemSpec JSON file and outputs the phased trajectory.`,
 		Annotations: map[string]string{"tier": "free"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if specFile == "" {
 				return fmt.Errorf("provide --spec <file>")
 			}
 
-			// Find solver
-			solverPath := findSolverCLI(solverDir)
-			if solverPath == "" {
-				return fmt.Errorf("cannot find Lagrangian solver cli.py\n" +
-					"  Set --solver-dir or ensure experiments/lagrangian-planner/ exists")
+			data, err := os.ReadFile(specFile)
+			if err != nil {
+				return fmt.Errorf("read spec: %w", err)
 			}
 
-			// Build command
-			cmdArgs := []string{solverPath, "solve", specFile}
+			// Parse spec to extract coordinates, dependencies, and solver config
+			var spec struct {
+				Coordinates  []planner.CoordinateSpec `json:"coordinates"`
+				Dependencies []planner.DependencySpec `json:"dependencies"`
+				Couplings    []planner.CouplingSpec   `json:"couplings"`
+				SolverConfig struct {
+					NumSteps         int     `json:"num_steps"`
+					NumPhases        int     `json:"num_phases"`
+					T                float64 `json:"T"`
+					GoalStrength     float64 `json:"goal_strength"`
+					WallStrength     float64 `json:"wall_strength"`
+					BarrierSharpness float64 `json:"barrier_sharpness"`
+				} `json:"solver_config"`
+			}
+			if err := json.Unmarshal(data, &spec); err != nil {
+				return fmt.Errorf("decode spec: %w", err)
+			}
+
+			solverCfg := planner.SolverConfig{
+				NumSteps:         spec.SolverConfig.NumSteps,
+				NumPhases:        spec.SolverConfig.NumPhases,
+				T:                spec.SolverConfig.T,
+				GoalStrength:     spec.SolverConfig.GoalStrength,
+				WallStrength:     spec.SolverConfig.WallStrength,
+				BarrierSharpness: spec.SolverConfig.BarrierSharpness,
+				MaxNewtonIter:    100,
+				NewtonTol:        1e-8,
+			}
+
+			result := planner.SolveTrajectory(spec.Coordinates, spec.Dependencies, spec.Couplings, solverCfg)
+
+			// Convert to TrajectoryData for backward-compatible output
+			td := planner.TrajectoryResultToData(result, spec.Coordinates)
+
+			out, err := json.MarshalIndent(td, "", "  ")
+			if err != nil {
+				return fmt.Errorf("marshal trajectory: %w", err)
+			}
+
 			if outputFile != "" {
-				cmdArgs = append(cmdArgs, "--output", outputFile)
-			}
-			if plotFile != "" {
-				cmdArgs = append(cmdArgs, "--plot", plotFile)
-			}
-
-			solverCmd := exec.CommandContext(cmd.Context(), "python3", cmdArgs...)
-			solverCmd.Stdout = os.Stdout
-			solverCmd.Stderr = os.Stderr
-
-			if err := solverCmd.Run(); err != nil {
-				return fmt.Errorf("solver failed: %w", err)
+				if err := os.WriteFile(outputFile, out, 0644); err != nil {
+					return fmt.Errorf("write output: %w", err)
+				}
+				fmt.Fprintf(os.Stderr, "Trajectory written to %s (converged=%v, iters=%d, action=%.4f)\n",
+					outputFile, result.Converged, result.Iterations, result.ClassicalAction)
+			} else {
+				fmt.Println(string(out))
 			}
 
 			return nil
@@ -396,8 +452,6 @@ on a ProblemSpec JSON file and outputs the phased trajectory.`,
 
 	cmd.Flags().StringVar(&specFile, "spec", "", "ProblemSpec JSON file (required)")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Output trajectory JSON file")
-	cmd.Flags().StringVar(&plotFile, "plot", "", "Save trajectory plot to file")
-	cmd.Flags().StringVar(&solverDir, "solver-dir", "", "Path to Lagrangian solver directory")
 	return cmd
 }
 
@@ -735,6 +789,15 @@ func loadPlanResultFromSpec(specFile string, specData []byte) (*planner.PlanResu
 				UseCaseTitle string  `json:"usecase_title"`
 			} `json:"source_triples"`
 		} `json:"coordinate_context"`
+		Couplings []struct {
+			Type          string   `json:"type"`
+			Strength      float64  `json:"strength"`
+			Description   string   `json:"description"`
+			Coordinates   []string `json:"coordinates"`
+			SharedObjects []string `json:"shared_objects"`
+			Blocked       string   `json:"blocked"`
+			Blocker       string   `json:"blocker"`
+		} `json:"couplings"`
 	}
 	if err := json.Unmarshal(specData, &spec); err != nil {
 		return nil, err
@@ -743,6 +806,19 @@ func loadPlanResultFromSpec(specFile string, specData []byte) (*planner.PlanResu
 	// Build result
 	result := &planner.PlanResult{
 		ProblemSpec: map[string]any{"name": spec.Name},
+	}
+
+	// Reconstruct couplings
+	for _, c := range spec.Couplings {
+		result.Couplings = append(result.Couplings, planner.CouplingSpec{
+			Type:          c.Type,
+			Strength:      c.Strength,
+			Description:   c.Description,
+			Coordinates:   c.Coordinates,
+			SharedObjects: c.SharedObjects,
+			Blocked:       c.Blocked,
+			Blocker:       c.Blocker,
+		})
 	}
 
 	for _, c := range spec.Coordinates {
@@ -813,6 +889,28 @@ func loadPlanResultFromSpec(specFile string, specData []byte) (*planner.PlanResu
 		}
 		// Note: uses default config — congruence loop call sites provide tuned config
 		fmt.Fprintf(os.Stderr, "Rebuilt graphs from %s\n", graphFile)
+	}
+
+	// Load trajectory sidecar
+	trajFile := basePath + "_trajectory.json"
+	if trajData, err := os.ReadFile(trajFile); err == nil {
+		var td planner.TrajectoryData
+		if jErr := json.Unmarshal(trajData, &td); jErr == nil {
+			// Convert TrajectoryData back to TrajectoryResult for BuildRequirementsDoc
+			tr := &planner.TrajectoryResult{
+				ClassicalAction: td.ClassicalAction,
+				EOMResidual:     td.EOMResidual,
+				Converged:       td.Converged,
+				Iterations:      td.Iterations,
+				Phases:          td.Phases,
+			}
+			for _, tc := range td.Coordinates {
+				tr.Q = append(tr.Q, tc.Values)
+			}
+			result.Trajectory = tr
+			fmt.Fprintf(os.Stderr, "Loaded trajectory from %s (converged=%v, phases=%d)\n",
+				trajFile, tr.Converged, len(tr.Phases))
+		}
 	}
 
 	return result, nil
@@ -968,14 +1066,14 @@ metrics and suggested adjustments.`,
 
 func cmdPlanRegress(cfg *config.Config, st store.Store) *cobra.Command {
 	var (
-		inputFile     string
-		inlineText    string
-		codebase      string
-		language      string
-		outputDir     string
-		maxIterations int
-		solverDir     string
-		enrichment    bool
+		inputFile        string
+		inlineText       string
+		codebase         string
+		language         string
+		outputDir        string
+		maxIterations    int
+		solverDir        string
+		noEnrichment     bool
 	)
 
 	cmd := &cobra.Command{
@@ -1027,9 +1125,8 @@ Each iteration writes to output-dir/iteration_N/.`,
 			// Configure
 			planCfg := planner.DefaultPlanConfig()
 			planCfg.DiscoveryMode = planner.ModeTucker
-			if enrichment {
-				planCfg.Enrichment = planner.DefaultEnrichmentConfig()
-				planCfg.Enrichment.Enabled = true
+			if noEnrichment {
+				planCfg.Enrichment.Enabled = false
 			}
 			if inputFile != "" {
 				planCfg.Name = strings.TrimSuffix(filepath.Base(inputFile), filepath.Ext(inputFile))
@@ -1186,7 +1283,7 @@ Each iteration writes to output-dir/iteration_N/.`,
 	cmd.Flags().StringVar(&outputDir, "output-dir", "", "Output directory for iterations (default: regress_output)")
 	cmd.Flags().IntVar(&maxIterations, "max-iterations", 10, "Maximum regression iterations")
 	cmd.Flags().StringVar(&solverDir, "solver-dir", "", "Path to Lagrangian solver directory")
-	cmd.Flags().BoolVar(&enrichment, "enrichment", false, "Enable TF-IDF + embedding enrichment pipeline")
+	cmd.Flags().BoolVar(&noEnrichment, "no-enrichment", false, "Disable TF-IDF + embedding enrichment pipeline (enabled by default)")
 	return cmd
 }
 
