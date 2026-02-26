@@ -13,6 +13,7 @@ import (
 	brokertotp "github.com/haiphen/haiphen-cli/internal/broker/totp"
 	"github.com/haiphen/haiphen-cli/internal/brokerstore"
 	"github.com/haiphen/haiphen-cli/internal/config"
+	"github.com/haiphen/haiphen-cli/internal/notify"
 	"github.com/haiphen/haiphen-cli/internal/signal"
 	"github.com/haiphen/haiphen-cli/internal/store"
 	"github.com/haiphen/haiphen-cli/internal/tui"
@@ -36,7 +37,7 @@ var brokerOptions = []brokerOption{
 	{"Blackstone", "blackstone", false},
 }
 
-// NewTradingWorkflow creates the 8-step trading workflow.
+// NewTradingWorkflow creates the 9-step trading workflow.
 func NewTradingWorkflow(cfg *config.Config, st store.Store) *Workflow {
 	return &Workflow{
 		ID:          "trading",
@@ -59,6 +60,7 @@ func NewTradingWorkflow(cfg *config.Config, st store.Store) *Workflow {
 			stepTradingHistory(cfg),
 			stepTradingWatch(cfg),
 			stepTradingSignals(cfg),
+			stepTradingNotifications(cfg, st),
 			stepTradingDaemon(cfg, st),
 		},
 	}
@@ -594,7 +596,119 @@ func stepTradingSignals(cfg *config.Config) Step {
 	)
 }
 
-// Step 7: Signal Daemon
+// Step 8: Notification Preferences
+func stepTradingNotifications(cfg *config.Config, st store.Store) Step {
+	return NewStep(
+		"trading.notifications", "Notification Preferences",
+		nil,
+		func(ctx context.Context, w io.Writer, state *State) StepResult {
+			tok, err := st.LoadToken()
+			if err != nil || tok == nil {
+				fmt.Fprintf(w, "  %s\n", tui.C(tui.Gray, "No auth token, skipping notification prefs."))
+				return StepResult{}
+			}
+
+			spin := tui.NewSpinner("Fetching notification preferences...")
+			prefs, err := notify.FetchPrefs(ctx, cfg.APIOrigin, tok.AccessToken)
+			if err != nil {
+				spin.Fail("Failed to fetch prefs")
+				fmt.Fprintf(w, "  %s %v\n", tui.C(tui.Yellow, "!"), err)
+				fmt.Fprintf(w, "  %s\n", tui.C(tui.Gray, "Continuing without desktop notifications."))
+				return StepResult{}
+			}
+			spin.Stop()
+
+			tui.TableRow(w, "Volume", prefs.Volume)
+			tui.TableRow(w, "Cooldown", fmt.Sprintf("%ds", prefs.CooldownSeconds))
+			if prefs.QuietStartUTC != nil && prefs.QuietEndUTC != nil {
+				tui.TableRow(w, "Quiet Hours", *prefs.QuietStartUTC+" – "+*prefs.QuietEndUTC+" UTC")
+			}
+			fmt.Fprintln(w)
+
+			ok, err := tui.Confirm("  Enable desktop notifications for the signal daemon?", true)
+			if err != nil {
+				return StepResult{BackToMenu: true}
+			}
+			state.Set(KeyNotifyEnabled, ok)
+
+			if ok {
+				fmt.Fprintf(w, "  %s Desktop notifications enabled\n", tui.C(tui.Green, "✓"))
+
+				modify, err := tui.Confirm("  Modify notification preferences?", false)
+				if err == nil && modify {
+					fields := make(map[string]interface{})
+
+					// Volume
+					volumes := []string{"high", "medium", "low", "off"}
+					labels := []string{
+						"high (all events)",
+						"medium (critical + important)",
+						"low (critical only)",
+						"off (disabled)",
+					}
+					idx, err := tui.Select("  Volume:", labels)
+					if err == nil {
+						fields["volume"] = volumes[idx]
+					}
+
+					// Quiet hours
+					fmt.Fprintln(w)
+					setQuiet, err := tui.Confirm("  Set quiet hours?", prefs.QuietStartUTC != nil)
+					if err == nil && setQuiet {
+						def := "22:00"
+						if prefs.QuietStartUTC != nil {
+							def = *prefs.QuietStartUTC
+						}
+						start, err := tui.TextInput(fmt.Sprintf("  Quiet start (HH:MM UTC) [%s]: ", def))
+						if err == nil {
+							if start == "" {
+								start = def
+							}
+							fields["quiet_start_utc"] = start
+						}
+
+						def = "06:00"
+						if prefs.QuietEndUTC != nil {
+							def = *prefs.QuietEndUTC
+						}
+						end, err := tui.TextInput(fmt.Sprintf("  Quiet end   (HH:MM UTC) [%s]: ", def))
+						if err == nil {
+							if end == "" {
+								end = def
+							}
+							fields["quiet_end_utc"] = end
+						}
+					}
+
+					// Cooldown
+					fmt.Fprintln(w)
+					cdStr, err := tui.TextInput(fmt.Sprintf("  Cooldown seconds (min 60) [%d]: ", prefs.CooldownSeconds))
+					if err == nil && cdStr != "" {
+						if v, parseErr := strconv.Atoi(cdStr); parseErr == nil && v >= 60 {
+							fields["cooldown_seconds"] = v
+						}
+					}
+
+					if len(fields) > 0 {
+						sp := tui.NewSpinner("Updating preferences...")
+						if err := notify.UpdatePrefs(ctx, cfg.APIOrigin, tok.AccessToken, fields); err != nil {
+							sp.Fail("Update failed")
+							fmt.Fprintf(w, "  %s %v\n", tui.C(tui.Yellow, "!"), err)
+						} else {
+							sp.Success("Preferences updated")
+						}
+					}
+				}
+			} else {
+				fmt.Fprintf(w, "  %s\n", tui.C(tui.Gray, "Desktop notifications disabled."))
+			}
+
+			return StepResult{}
+		},
+	)
+}
+
+// Step 9: Signal Daemon
 func stepTradingDaemon(cfg *config.Config, st store.Store) Step {
 	return NewStep(
 		"trading.daemon", "Signal Daemon",
@@ -636,6 +750,9 @@ func stepTradingDaemon(cfg *config.Config, st store.Store) Step {
 			forkArgs := []string{"signal", "daemon", "--foreground",
 				"--api-origin", cfg.APIOrigin,
 				"--profile", cfg.Profile}
+			if state.GetBool(KeyNotifyEnabled) {
+				forkArgs = append(forkArgs, "--notify")
+			}
 
 			proc := exec.Command(exe, forkArgs...)
 			proc.Env = append(os.Environ(), "HAIPHEN_SIGNAL_TOKEN="+tok.AccessToken)

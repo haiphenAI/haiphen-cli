@@ -30,8 +30,9 @@ const (
 	KeyAccountID  = "account_id"
 	KeyEquity     = "equity"
 	KeyBuyingPower = "buying_power"
-	KeyDaemonPID  = "daemon_pid"
-	KeyRuleCount  = "rule_count"
+	KeyDaemonPID      = "daemon_pid"
+	KeyRuleCount      = "rule_count"
+	KeyNotifyEnabled  = "notify_enabled"
 
 	// Prospect state keys
 	KeyTargetID           = "target_id"

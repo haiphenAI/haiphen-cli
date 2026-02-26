@@ -13,15 +13,24 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/haiphen/haiphen-cli/internal/notify"
 )
 
 // DaemonConfig holds daemon lifecycle config.
 type DaemonConfig struct {
-	Profile     string
-	APIOrigin   string
-	Token       string
-	RulesDir    string
-	MaxOrderQty int
+	Profile       string
+	APIOrigin     string
+	Token         string
+	RulesDir      string
+	MaxOrderQty   int
+	DesktopNotify bool
+}
+
+// NotifyConfig controls desktop notification behaviour in the daemon.
+type NotifyConfig struct {
+	Enabled bool
+	Prefs   *notify.Prefs
 }
 
 // PIDPath returns the PID file path for a profile.
@@ -376,7 +385,9 @@ func connectAndStream(ctx context.Context, apiOrigin, token string, handler func
 }
 
 // EventLogger runs a goroutine that logs events and optionally posts them to the API.
-func EventLogger(ctx context.Context, events <-chan Event, apiOrigin, token string) {
+// If nc.Enabled is true, actionable events also fire desktop notifications gated by
+// the user's volume preference and quiet hours.
+func EventLogger(ctx context.Context, events <-chan Event, apiOrigin, token string, nc NotifyConfig) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -394,12 +405,69 @@ func EventLogger(ctx context.Context, events <-chan Event, apiOrigin, token stri
 				"order_id":   ev.OrderID,
 			})
 
+			// Desktop notification (best-effort, non-blocking)
+			if nc.Enabled && nc.Prefs != nil {
+				if notify.ShouldNotify(nc.Prefs, ev.EventType) &&
+					!notify.IsQuietHours(nc.Prefs.QuietStartUTC, nc.Prefs.QuietEndUTC) {
+					title := formatNotifyTitle(ev)
+					body := formatNotifyBody(ev)
+					go func() {
+						if err := notify.Send(title, body); err != nil {
+							LogJSON("warn", "desktop notification failed", map[string]interface{}{
+								"error": err.Error(),
+							})
+						}
+					}()
+				}
+			}
+
 			// Async POST to API (best-effort)
 			if token != "" && apiOrigin != "" {
 				go postEvent(apiOrigin, token, ev)
 			}
 		}
 	}
+}
+
+func formatNotifyTitle(ev Event) string {
+	switch ev.EventType {
+	case "entry_triggered":
+		return "Entry Triggered"
+	case "exit_triggered":
+		return "Exit Triggered"
+	case "order_placed":
+		return "Order Placed"
+	case "order_failed":
+		return "Order Failed"
+	case "cooldown_blocked":
+		return "Cooldown Active"
+	default:
+		return "Signal Event"
+	}
+}
+
+func formatNotifyBody(ev Event) string {
+	parts := []string{}
+	if ev.Symbol != "" {
+		parts = append(parts, ev.Symbol)
+	}
+	if ev.OrderSide != "" {
+		parts = append(parts, ev.OrderSide)
+	}
+	if ev.OrderQty > 0 {
+		parts = append(parts, fmt.Sprintf("qty:%.0f", ev.OrderQty))
+	}
+	if ev.OrderID != "" {
+		short := ev.OrderID
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		parts = append(parts, "id:"+short)
+	}
+	if len(parts) == 0 {
+		return ev.EventType
+	}
+	return strings.Join(parts, " · ")
 }
 
 func postEvent(apiOrigin, token string, ev Event) {

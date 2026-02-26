@@ -18,6 +18,7 @@ import (
 	brokertotp "github.com/haiphen/haiphen-cli/internal/broker/totp"
 	"github.com/haiphen/haiphen-cli/internal/brokerstore"
 	"github.com/haiphen/haiphen-cli/internal/config"
+	"github.com/haiphen/haiphen-cli/internal/notify"
 	sig "github.com/haiphen/haiphen-cli/internal/signal"
 	"github.com/haiphen/haiphen-cli/internal/store"
 	"github.com/haiphen/haiphen-cli/internal/tui"
@@ -54,8 +55,9 @@ func cmdSignal(cfg *config.Config, st store.Store) *cobra.Command {
 
 func cmdSignalDaemon(cfg *config.Config, st store.Store) *cobra.Command {
 	var (
-		foreground bool
-		dryRun     bool
+		foreground     bool
+		dryRun         bool
+		desktopNotify  bool
 	)
 
 	cmd := &cobra.Command{
@@ -96,6 +98,9 @@ func cmdSignalDaemon(cfg *config.Config, st store.Store) *cobra.Command {
 					"--profile", cfg.Profile}
 				if dryRun {
 					forkArgs = append(forkArgs, "--dry-run")
+				}
+				if desktopNotify {
+					forkArgs = append(forkArgs, "--notify")
 				}
 
 				proc := exec.Command(exe, forkArgs...)
@@ -171,8 +176,27 @@ func cmdSignalDaemon(cfg *config.Config, st store.Store) *cobra.Command {
 			ctx, cancel := context.WithCancel(cmd.Context())
 			defer cancel()
 
+			// Build notification config
+			nc := sig.NotifyConfig{}
+			if desktopNotify {
+				nc.Enabled = true
+				prefs, err := notify.FetchPrefs(ctx, cfg.APIOrigin, token)
+				if err != nil {
+					sig.LogJSON("warn", "failed to fetch notification prefs, using defaults", map[string]interface{}{
+						"error": err.Error(),
+					})
+					nc.Prefs = notify.DefaultPrefs()
+				} else {
+					nc.Prefs = prefs
+				}
+				sig.LogJSON("info", "desktop notifications enabled", map[string]interface{}{
+					"volume":   nc.Prefs.Volume,
+					"cooldown": nc.Prefs.CooldownSeconds,
+				})
+			}
+
 			// Start event logger
-			go sig.EventLogger(ctx, events, cfg.APIOrigin, token)
+			go sig.EventLogger(ctx, events, cfg.APIOrigin, token, nc)
 
 			// Signal handler
 			sigCh := make(chan os.Signal, 1)
@@ -197,6 +221,7 @@ func cmdSignalDaemon(cfg *config.Config, st store.Store) *cobra.Command {
 
 	cmd.Flags().BoolVar(&foreground, "foreground", false, "Run in foreground (for debugging)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Evaluate rules but never place orders")
+	cmd.Flags().BoolVar(&desktopNotify, "notify", false, "Enable desktop notifications for signal events")
 	return cmd
 }
 

@@ -181,6 +181,7 @@ func main() {
 	root.AddCommand(cmdProspect(cfg, st))
 	root.AddCommand(cmdBroker(cfg, st))
 	root.AddCommand(cmdSignal(cfg, st))
+	root.AddCommand(cmdNotifications(cfg, st))
 	root.AddCommand(cmdPlan(cfg, st))
 	root.AddCommand(cmdVersion())
 
