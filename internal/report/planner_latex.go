@@ -337,24 +337,18 @@ func humanizeWorkstream(s string) string {
 	return strings.Join(words, " ")
 }
 
-// ServiceMeta holds display metadata for a Haiphen service.
-type ServiceMeta struct {
-	Label string // Human-friendly display name
-	Color string // LaTeX color name (from haiphen palette)
-	Desc  string // Short description (pre-escaped for LaTeX)
-}
-
-// serviceRegistry is the single source of truth for service display metadata.
-// Add new services here — all rendering (TikZ pipeline, tables, branding) reads from this.
-var serviceRegistry = map[string]ServiceMeta{
-	"secure":   {Label: "Secure", Color: "haiphenRed", Desc: "CVE matching \\& vulnerability assessment"},
-	"network":  {Label: "Network", Color: "haiphenBlue", Desc: "Protocol analysis \\& traffic inspection"},
-	"graph":    {Label: "Graph", Color: "haiphenPurple", Desc: "Entity intelligence \\& relationship mapping"},
-	"risk":     {Label: "Risk", Color: "haiphenAmber", Desc: "Monte Carlo risk simulation \\& VaR"},
-	"causal":   {Label: "Causal", Color: "haiphenTeal", Desc: "DAG builder \\& root-cause inference"},
-	"supply":   {Label: "Supply", Color: "haiphenBlue", Desc: "Counterparty risk scoring"},
-	"platform": {Label: "Platform", Color: "haiphenBlue", Desc: "Brokerage integration \\& trade execution"},
-	"prospect": {Label: "Prospect", Color: "haiphenPurple", Desc: "Automated infrastructure research"},
+// plannerServiceRegistry is the single source of truth for service display metadata
+// in planner reports. Uses the package-level ServiceMeta type from report.go.
+// Add new services here — all planner rendering (TikZ pipeline, tables, branding) reads from this.
+var plannerServiceRegistry = map[string]ServiceMeta{
+	"secure":   {Key: "secure", Label: "Secure", Color: "haiphenRed", Desc: "CVE matching \\& vulnerability assessment"},
+	"network":  {Key: "network", Label: "Network", Color: "haiphenBlue", Desc: "Protocol analysis \\& traffic inspection"},
+	"graph":    {Key: "graph", Label: "Graph", Color: "haiphenPurple", Desc: "Entity intelligence \\& relationship mapping"},
+	"risk":     {Key: "risk", Label: "Risk", Color: "haiphenAmber", Desc: "Monte Carlo risk simulation \\& VaR"},
+	"causal":   {Key: "causal", Label: "Causal", Color: "haiphenTeal", Desc: "DAG builder \\& root-cause inference"},
+	"supply":   {Key: "supply", Label: "Supply", Color: "haiphenBlue", Desc: "Counterparty risk scoring"},
+	"platform": {Key: "platform", Label: "Platform", Color: "haiphenBlue", Desc: "Brokerage integration \\& trade execution"},
+	"prospect": {Key: "prospect", Label: "Prospect", Color: "haiphenPurple", Desc: "Automated infrastructure research"},
 }
 
 // servicePipelineOrder defines the left-to-right rendering order for the TikZ pipeline.
@@ -364,7 +358,7 @@ var servicePipelineOrder = []string{"secure", "network", "causal", "risk", "grap
 // getServiceMeta returns metadata for a service key, with auto-generated fallbacks
 // for services not in the registry (so new services render without code changes).
 func getServiceMeta(key string) ServiceMeta {
-	if m, ok := serviceRegistry[key]; ok {
+	if m, ok := plannerServiceRegistry[key]; ok {
 		return m
 	}
 	// Auto-generate: capitalize key as label, default color, empty desc
@@ -890,9 +884,31 @@ func CoordinateToLaTeX(coord planner.CoordinateRequirement) string {
 
 // renderSystemOverviewTikZ generates a full-width TikZ figure showing coordinates
 // as nodes in a grid, color-coded by mass, with coupling edges.
+// maxOverviewCoords is the maximum number of coordinates shown in the system overview.
+// Beyond this, the TikZ grid exceeds page height. Top coordinates by mass are kept.
+const maxOverviewCoords = 8
+
+// maxOverviewEdges caps the number of coupling + tool edges to avoid spaghetti.
+const maxOverviewEdges = 12
+
 func renderSystemOverviewTikZ(doc *planner.RequirementsDoc) string {
 	if doc == nil || len(doc.Coordinates) == 0 {
 		return ""
+	}
+
+	// Select coordinates to display: top N by mass
+	coords := make([]planner.CoordinateRequirement, len(doc.Coordinates))
+	copy(coords, doc.Coordinates)
+	totalCoords := len(coords)
+	if len(coords) > maxOverviewCoords {
+		sort.Slice(coords, func(i, j int) bool { return coords[i].Mass > coords[j].Mass })
+		coords = coords[:maxOverviewCoords]
+	}
+
+	// Build name→display index map (for edge lookups)
+	coordIdx := make(map[string]int)
+	for i, cr := range coords {
+		coordIdx[cr.Name] = i
 	}
 
 	var b strings.Builder
@@ -901,7 +917,10 @@ func renderSystemOverviewTikZ(doc *planner.RequirementsDoc) string {
 	b.WriteString("  coordbox/.style={draw,rounded corners=3pt,minimum width=2.8cm,minimum height=1.2cm,font=\\small,align=center,thick}]\n")
 
 	cols := 3
-	for i, cr := range doc.Coordinates {
+	if len(coords) > 6 {
+		cols = 4 // wider grid for 7-8 coordinates
+	}
+	for i, cr := range coords {
 		name := humanizeWorkstream(cr.DisplayName)
 		if name == "" {
 			name = cr.Name
@@ -924,14 +943,14 @@ func renderSystemOverviewTikZ(doc *planner.RequirementsDoc) string {
 			fillColor, nodeID, x, y, EscapeLatex(truncStr(name, 18)), cr.Mass, len(cr.Items)))
 	}
 
-	// Coupling edges with shared object labels
+	// Coupling edges with shared object labels (capped)
+	edgeCount := 0
 	if len(doc.Couplings) > 0 {
-		coordIdx := make(map[string]int)
-		for i, cr := range doc.Coordinates {
-			coordIdx[cr.Name] = i
-		}
 		rendered := make(map[string]bool)
 		for _, c := range doc.Couplings {
+			if edgeCount >= maxOverviewEdges {
+				break
+			}
 			if len(c.Coordinates) < 2 || len(c.SharedObjects) == 0 {
 				continue
 			}
@@ -939,48 +958,57 @@ func renderSystemOverviewTikZ(doc *planner.RequirementsDoc) string {
 			if rendered[key] {
 				continue
 			}
-			rendered[key] = true
 			fromIdx, fromOK := coordIdx[c.Coordinates[0]]
 			toIdx, toOK := coordIdx[c.Coordinates[1]]
 			if !fromOK || !toOK {
-				continue
+				continue // one or both coordinates not in displayed set
 			}
+			rendered[key] = true
 			label := strings.Join(c.SharedObjects, ", ")
 			if len(label) > 30 {
 				label = label[:27] + "..."
 			}
 			b.WriteString(fmt.Sprintf("  \\draw[<->,thick,haiphenPurple,dashed] (c%d) -- (c%d) node[midway,above,draw=none,font=\\tiny,text=haiphenGray] {%s};\n",
 				fromIdx, toIdx, EscapeLatex(label)))
+			edgeCount++
 		}
 	}
 
-	// Cross-coordinate tool dependency edges
+	// Cross-coordinate tool dependency edges (capped, sharing the edge budget)
 	toolToCoord := make(map[string][]int)
-	for i, cr := range doc.Coordinates {
+	for i, cr := range coords {
 		for _, t := range cr.Tools {
 			toolToCoord[t.Name] = append(toolToCoord[t.Name], i)
 		}
 	}
 	crossRendered := make(map[string]bool)
-	for tool, coords := range toolToCoord {
-		if len(coords) < 2 {
+	for tool, idxs := range toolToCoord {
+		if len(idxs) < 2 {
 			continue
 		}
-		for a := 0; a < len(coords); a++ {
-			for bb := a + 1; bb < len(coords); bb++ {
-				key := fmt.Sprintf("%d|%d", coords[a], coords[bb])
+		for a := 0; a < len(idxs); a++ {
+			for bb := a + 1; bb < len(idxs); bb++ {
+				if edgeCount >= maxOverviewEdges {
+					break
+				}
+				key := fmt.Sprintf("%d|%d", idxs[a], idxs[bb])
 				if crossRendered[key] {
 					continue
 				}
 				crossRendered[key] = true
 				b.WriteString(fmt.Sprintf("  \\draw[->,dotted,haiphenBlue] (c%d) -- (c%d) node[midway,below,draw=none,font=\\tiny,text=haiphenGray] {%s};\n",
-					coords[a], coords[bb], EscapeLatex(truncStr(tool, 20))))
+					idxs[a], idxs[bb], EscapeLatex(truncStr(tool, 20))))
+				edgeCount++
 			}
 		}
 	}
 
 	b.WriteString("\\end{tikzpicture}\n")
-	b.WriteString("\\caption{System overview: coordinates (color = mass), dashed = couplings, dotted = shared tools.}\n")
+	caption := "System overview: coordinates (color = mass), dashed = couplings, dotted = shared tools"
+	if totalCoords > maxOverviewCoords {
+		caption += fmt.Sprintf(". Showing top %d of %d workstreams by mass", maxOverviewCoords, totalCoords)
+	}
+	b.WriteString(fmt.Sprintf("\\caption{%s.}\n", caption))
 	b.WriteString("\\end{figure*}\n\n")
 	return b.String()
 }
