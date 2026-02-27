@@ -800,7 +800,7 @@ func RenderPlanReport(entityName string, doc *planner.RequirementsDoc, traj *pla
 	b.WriteString("\\newpage\n\\onecolumn\n\\thispagestyle{empty}\n\\vspace*{\\fill}\n\\begin{center}\n\n")
 
 	b.WriteString("\\IfFileExists{robot_haiphen.png}{%\n")
-	b.WriteString("  \\includegraphics[width=3cm]{robot_haiphen}\\\\[12pt]\n")
+	b.WriteString("  \\includegraphics[height=2cm,keepaspectratio]{robot_haiphen}\\\\[12pt]\n")
 	b.WriteString("}{%\n  \\rule{3cm}{3cm}\\\\[12pt]\n}\n\n")
 
 	b.WriteString("{\\Large\\textbf{Haiphen Intelligence Platform}}\\\\[6pt]\n")
