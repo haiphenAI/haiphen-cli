@@ -13,6 +13,7 @@ type ProspectContext struct {
 	EntityName      string             `json:"entity_name"`
 	VulnerabilityID string             `json:"vulnerability_id"`
 	Summary         string             `json:"summary"`
+	CrawledText     string             `json:"crawled_text,omitempty"`
 	ServiceScores   map[string]float64 `json:"service_scores"`
 	Requirements    []string           `json:"requirements"`
 	Findings        map[string]string  `json:"findings"`

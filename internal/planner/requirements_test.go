@@ -3,6 +3,7 @@ package planner
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -850,4 +851,517 @@ func stringContains(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// ---- deriveIOFromTensor tests ----
+
+func TestDeriveIOFromTensor_PopulatesIO(t *testing.T) {
+	// Build a tensor where service "svc" performs both acquire and persist actions
+	tensor := &Tensor3{
+		Data:     make([]float64, 1*3*2), // 1 service × 3 actions × 2 objects
+		DimS:     1,
+		DimA:     3,
+		DimO:     2,
+		Services: []string{"svc"},
+		Actions:  []string{"fetch", "transform", "store"},
+		Objects:  []string{"raw_data", "report"},
+	}
+	// svc fetches raw_data → input
+	tensor.Data[0*3*2+0*2+0] = 1.0 // T[svc, fetch, raw_data]
+	// svc stores report → output
+	tensor.Data[0*3*2+2*2+1] = 1.0 // T[svc, store, report]
+	// svc transforms raw_data → both
+	tensor.Data[0*3*2+1*2+0] = 0.8 // T[svc, transform, raw_data]
+
+	sf := &ScoredFeature{
+		FeatureTuple: FeatureTuple{
+			Service: "svc",
+			Verb:    "transform",
+		},
+	}
+
+	inputs, outputs := deriveIOFromTensor(sf, nil, tensor)
+
+	if len(inputs) == 0 {
+		t.Error("expected inputs to be populated (fetch/transform act on raw_data)")
+	}
+	if len(outputs) == 0 {
+		t.Error("expected outputs to be populated (store acts on report)")
+	}
+
+	// raw_data should be an input (fetch is an input verb)
+	hasRawData := false
+	for _, p := range inputs {
+		if p.Name == "raw_data" {
+			hasRawData = true
+		}
+	}
+	if !hasRawData {
+		t.Error("expected raw_data in inputs")
+	}
+
+	// report should be an output (store is an output verb)
+	hasReport := false
+	for _, p := range outputs {
+		if p.Name == "report" {
+			hasReport = true
+		}
+	}
+	if !hasReport {
+		t.Error("expected report in outputs")
+	}
+}
+
+func TestDeriveIOFromTensor_FallbackOnly(t *testing.T) {
+	// FeatureToToolSpec for a composite feature returns empty I/O.
+	// With tensor, FeatureToToolSpecWithTensor should derive I/O as fallback.
+	tensor := &Tensor3{
+		Data:     make([]float64, 1*2*1),
+		DimS:     1,
+		DimA:     2,
+		DimO:     1,
+		Services: []string{"risk"},
+		Actions:  []string{"detect", "persist"},
+		Objects:  []string{"anomaly_report"},
+	}
+	tensor.Data[0*2*1+0*1+0] = 1.0 // T[risk, detect, anomaly_report]
+	tensor.Data[0*2*1+1*1+0] = 1.0 // T[risk, persist, anomaly_report]
+
+	sf := &ScoredFeature{
+		FeatureTuple: FeatureTuple{
+			Service:    "risk",
+			AssetType:  AssetFeature,
+			Identifier: "Anomaly Detection",
+			Detail:     "Detect anomalies in risk data",
+			Verb:       "detect",
+		},
+		Score: 0.8,
+	}
+
+	// Without tensor: composite feature has no I/O
+	tsBasic := FeatureToToolSpec(sf, nil)
+	if len(tsBasic.Inputs) > 0 || len(tsBasic.Outputs) > 0 {
+		t.Skip("base FeatureToToolSpec already populates I/O for this feature type")
+	}
+
+	// With tensor: should derive I/O
+	tsWithTensor := FeatureToToolSpecWithTensor(sf, nil, nil, tensor)
+	if len(tsWithTensor.Inputs) == 0 && len(tsWithTensor.Outputs) == 0 {
+		t.Error("expected tensor fallback to populate at least inputs or outputs")
+	}
+}
+
+// ---- Tier 2 Feature Decomposition tests ----
+
+func TestRequirementItem_HasInputsOutputs(t *testing.T) {
+	// Build a result with a feature that has tensor data — should get I/O threaded through
+	tensor := &Tensor3{
+		Data:     make([]float64, 1*2*2),
+		DimS:     1,
+		DimA:     2,
+		DimO:     2,
+		Services: []string{"analytics"},
+		Actions:  []string{"detect", "store"},
+		Objects:  []string{"anomaly_report", "raw_data"},
+	}
+	tensor.Data[0*2*2+0*2+0] = 1.0 // T[analytics, detect, anomaly_report]
+	tensor.Data[0*2*2+1*2+1] = 1.0 // T[analytics, store, raw_data]
+
+	result := &PlanResult{
+		ProblemSpec: map[string]any{"name": "io_test"},
+		Tensor:      tensor,
+		Coordinates: []CoordinateSpec{
+			{Name: "coord_0", Mass: 1.0, Damping: 2.0},
+		},
+		DiscoveredCoordinates: []DiscoveredCoordinate{
+			{
+				CoordinateSpec: CoordinateSpec{Name: "coord_0", Mass: 1.0, Damping: 2.0},
+				LatentIndex:    0,
+				ServiceWeights: []float64{1.0},
+				ActionLoadings: []float64{0.5, 0.5},
+			},
+		},
+		CoordinateFeatures: map[string]*CoordinateFeatures{
+			"coord_0": {
+				CoordinateName: "coord_0",
+				DisplayName:    "analytics_coord",
+				Scored: []ScoredFeature{
+					{
+						FeatureTuple: FeatureTuple{
+							Service:    "analytics",
+							AssetType:  AssetFeature,
+							Identifier: "Anomaly Detection",
+							Detail:     "Detect anomalies in analytics data",
+							Verb:       "detect",
+						},
+						Score: 0.8,
+					},
+				},
+				ByType: map[AssetType][]ScoredFeature{},
+			},
+		},
+	}
+
+	doc := BuildRequirementsDoc(result, DefaultAggregationSchema())
+
+	// Find the feature item
+	found := false
+	for _, cr := range doc.Coordinates {
+		for _, item := range cr.Items {
+			if item.AssetType == string(AssetFeature) {
+				found = true
+				if len(item.Inputs) == 0 && len(item.Outputs) == 0 {
+					t.Error("Tier 2 feature item should have Inputs or Outputs from tensor derivation")
+				}
+				// Verify no overlap: an object should not appear in both inputs AND outputs
+				outNames := make(map[string]bool)
+				for _, o := range item.Outputs {
+					outNames[o.Name] = true
+				}
+				for _, in := range item.Inputs {
+					if outNames[in.Name] {
+						t.Errorf("input %q also appears in outputs — exclusive assignment failed", in.Name)
+					}
+				}
+			}
+		}
+	}
+	if !found {
+		t.Error("feature item not found in requirements doc")
+	}
+}
+
+func TestDeriveInvocationHint(t *testing.T) {
+	tensor := &Tensor3{
+		Data:     make([]float64, 1*3*1),
+		DimS:     1,
+		DimA:     3,
+		DimO:     1,
+		Services: []string{"monitoring"},
+		Actions:  []string{"monitor", "check", "store"},
+		Objects:  []string{"metrics"},
+	}
+	// "monitor" is the dominant verb
+	tensor.Data[0*3*1+0*1+0] = 5.0 // T[monitoring, monitor, metrics]
+	tensor.Data[0*3*1+1*1+0] = 1.0 // T[monitoring, check, metrics]
+	tensor.Data[0*3*1+2*1+0] = 0.5 // T[monitoring, store, metrics]
+
+	sf := &ScoredFeature{
+		FeatureTuple: FeatureTuple{
+			Service:   "monitoring",
+			AssetType: AssetFeature,
+			Verb:      "monitor",
+		},
+	}
+
+	hint := deriveInvocationHint(sf, nil, tensor)
+	if hint == "" {
+		t.Error("expected invocation hint for 'monitor' verb, got empty")
+	}
+	if hint != "polling loop / event listener" {
+		t.Errorf("expected 'polling loop / event listener', got %q", hint)
+	}
+
+	// Also test that FeatureToToolSpecWithTensor populates Invocation
+	ts := FeatureToToolSpecWithTensor(sf, nil, nil, tensor)
+	if ts.Invocation == "" {
+		t.Error("FeatureToToolSpecWithTensor should populate Invocation for features")
+	}
+}
+
+func TestDeriveFeatureAcceptance(t *testing.T) {
+	scored := []ScoredFeature{
+		{FeatureTuple: FeatureTuple{Service: "svc", AssetType: AssetCLICommand, Identifier: "cli1", Detail: "cli", Verb: "run"}, Score: 0.9},
+		{FeatureTuple: FeatureTuple{Service: "svc", AssetType: AssetFeature, Identifier: "feat1", Detail: "feat", Verb: "build"}, Score: 0.7},
+		{FeatureTuple: FeatureTuple{Service: "svc", AssetType: AssetUseCase, Identifier: "UC1", Detail: "Use case", Verb: "run"}, Score: 0.5},
+	}
+
+	cf := &CoordinateFeatures{
+		CoordinateName: "coord1",
+		DisplayName:    "test_coord",
+		Scored:         scored,
+		ByType:         map[AssetType][]ScoredFeature{},
+	}
+	fg := BuildFeatureGraph(cf)
+
+	ucMeta := map[string]*UseCaseMeta{
+		"svc|run|uc1": {
+			Service: "svc",
+			Title:   "UC1",
+			Problem: "Users need automated builds",
+		},
+	}
+
+	// feat1 is Tier 2, UC1 is Tier 3 — validates edges go from UC1 → feat1
+	feat := &scored[1]
+	ac := deriveFeatureAcceptance(feat, fg, ucMeta)
+
+	if ac == "" {
+		t.Error("expected acceptance criteria from dependent use case")
+	}
+	if !strings.Contains(ac, "Enables:") {
+		t.Errorf("expected 'Enables:' prefix, got %q", ac)
+	}
+}
+
+func TestWriteItemInputsOutputs_RendersFeatures(t *testing.T) {
+	item := RequirementItem{
+		AssetType:  string(AssetFeature),
+		Category:   "Security",
+		Invocation: "analysis pipeline",
+		Inputs: []ToolParam{
+			{Name: "raw_data", Type: "object", Required: true},
+		},
+		Outputs: []ToolParam{
+			{Name: "anomaly_report", Type: "object"},
+		},
+	}
+
+	var b strings.Builder
+	writeItemInputsOutputs(&b, item)
+	result := b.String()
+
+	if !strings.Contains(result, "Category: Security") {
+		t.Error("expected Category in output")
+	}
+	if !strings.Contains(result, "Invocation: `analysis pipeline`") {
+		t.Error("expected Invocation in output")
+	}
+	if !strings.Contains(result, "Inputs:") {
+		t.Error("expected Inputs in output")
+	}
+	if !strings.Contains(result, "`raw_data`") {
+		t.Error("expected raw_data param in output")
+	}
+	if !strings.Contains(result, "Outputs:") {
+		t.Error("expected Outputs in output")
+	}
+	if !strings.Contains(result, "`anomaly_report`") {
+		t.Error("expected anomaly_report param in output")
+	}
+}
+
+func TestServiceMetadata_PopulatesCategory(t *testing.T) {
+	services := []MissionService{
+		{
+			Key: "auth",
+			Tech: MissionLens{
+				Eyebrow: "Security",
+				Problem: "Authentication is fragmented",
+			},
+		},
+		{
+			Key: "data",
+			Tech: MissionLens{
+				Eyebrow: "Analytics",
+				Problem: "Data pipelines are slow",
+			},
+		},
+	}
+
+	meta := buildServiceMetadata(services, "tech")
+
+	if meta["auth"].Eyebrow != "Security" {
+		t.Errorf("expected auth Eyebrow 'Security', got %q", meta["auth"].Eyebrow)
+	}
+	if meta["data"].Problem != "Data pipelines are slow" {
+		t.Errorf("expected data Problem, got %q", meta["data"].Problem)
+	}
+
+	// Now test it flows through to RequirementItem.Category in BuildRequirementsDoc
+	result := &PlanResult{
+		ProblemSpec: map[string]any{"name": "meta_test"},
+		Coordinates: []CoordinateSpec{
+			{Name: "coord_0", Mass: 1.0, Damping: 2.0},
+		},
+		DiscoveredCoordinates: []DiscoveredCoordinate{
+			{CoordinateSpec: CoordinateSpec{Name: "coord_0", Mass: 1.0, Damping: 2.0}, LatentIndex: 0},
+		},
+		CoordinateFeatures: map[string]*CoordinateFeatures{
+			"coord_0": {
+				CoordinateName: "coord_0",
+				DisplayName:    "auth_coord",
+				Scored: []ScoredFeature{
+					{
+						FeatureTuple: FeatureTuple{
+							Service:    "auth",
+							AssetType:  AssetFeature,
+							Identifier: "Token Validation",
+							Detail:     "Validate auth tokens",
+							Verb:       "validate",
+						},
+						Score: 0.8,
+					},
+				},
+				ByType: map[AssetType][]ScoredFeature{},
+			},
+		},
+		ServiceMetadata: meta,
+	}
+
+	doc := BuildRequirementsDoc(result, DefaultAggregationSchema())
+
+	foundCategory := false
+	for _, cr := range doc.Coordinates {
+		for _, item := range cr.Items {
+			if item.Category == "Security" {
+				foundCategory = true
+			}
+		}
+	}
+	if !foundCategory {
+		t.Error("expected item.Category to be populated from ServiceMetadata")
+	}
+}
+
+func TestBuildRequirementsDoc_Tier3Enrichment(t *testing.T) {
+	scored := []ScoredFeature{
+		{FeatureTuple: FeatureTuple{Service: "svc", AssetType: AssetCLICommand, Identifier: "cmd1", Detail: "cmd1", Verb: "run"}, Score: 0.9},
+		{FeatureTuple: FeatureTuple{Service: "svc", AssetType: AssetFeature, Identifier: "feat1", Detail: "feat1", Verb: "build"}, Score: 0.7},
+		{FeatureTuple: FeatureTuple{Service: "svc", AssetType: AssetUseCase, Identifier: "Full Pipeline", Detail: "Run full pipeline", Verb: "run"}, Score: 0.5},
+	}
+
+	cf := &CoordinateFeatures{
+		CoordinateName: "coord1",
+		DisplayName:    "test_coord",
+		Scored:         scored,
+		ByType:         map[AssetType][]ScoredFeature{},
+	}
+	fg := BuildFeatureGraph(cf)
+
+	result := &PlanResult{
+		ProblemSpec: map[string]any{"name": "tier3_test"},
+		Coordinates: []CoordinateSpec{
+			{Name: "coord1", Mass: 2.5, Damping: 1.8},
+		},
+		DiscoveredCoordinates: []DiscoveredCoordinate{
+			{CoordinateSpec: CoordinateSpec{Name: "coord1"}, LatentIndex: 0},
+		},
+		CoordinateFeatures: map[string]*CoordinateFeatures{"coord1": cf},
+		FeatureGraphs:      map[string]*FeatureGraph{"coord1": fg},
+		UseCaseMetadata: map[string]*UseCaseMeta{
+			"svc|run|full_pipeline": {
+				Service:  "svc",
+				Title:    "Full Pipeline",
+				Problem:  "Need end-to-end automation",
+				Solution: "Build a multi-stage pipeline with CI/CD",
+			},
+		},
+		Couplings: []CouplingSpec{
+			{
+				Type:          "spring",
+				Coordinates:   []string{"coord1", "coord2"},
+				Strength:      3.5,
+				SharedObjects: []string{"config_schema", "auth_token"},
+			},
+		},
+		Trajectory: &TrajectoryResult{
+			Converged: true,
+			Phases: []TrajPhase{
+				{Phase: 1, Forces: map[string]float64{"coord1": 5.2}},
+				{Phase: 2, Forces: map[string]float64{"coord1": 8.7}},
+				{Phase: 3, Forces: map[string]float64{"coord1": 3.1}},
+			},
+		},
+	}
+
+	doc := BuildRequirementsDoc(result, DefaultAggregationSchema())
+
+	// Find the use case item
+	var ucItem *RequirementItem
+	for _, cr := range doc.Coordinates {
+		for i, item := range cr.Items {
+			if item.Title == "Full Pipeline" {
+				ucItem = &cr.Items[i]
+				break
+			}
+		}
+	}
+	if ucItem == nil {
+		t.Fatal("use case item 'Full Pipeline' not found")
+	}
+
+	// Solution
+	if ucItem.Solution != "Build a multi-stage pipeline with CI/CD" {
+		t.Errorf("Solution: expected pipeline text, got %q", ucItem.Solution)
+	}
+
+	// MVPComposition — should have counts from the graph path (cli_command → tier 0, feature → tier 2)
+	if ucItem.MVPComposition == nil {
+		t.Error("MVPComposition should be populated")
+	} else {
+		total := 0
+		for _, count := range ucItem.MVPComposition {
+			total += count
+		}
+		if total == 0 {
+			t.Error("MVPComposition total count should be > 0")
+		}
+	}
+
+	// IntegrationObjects — from coupling shared objects
+	if len(ucItem.IntegrationObjects) != 2 {
+		t.Errorf("IntegrationObjects: expected 2, got %d", len(ucItem.IntegrationObjects))
+	} else {
+		// Should be sorted alphabetically
+		if ucItem.IntegrationObjects[0] != "auth_token" || ucItem.IntegrationObjects[1] != "config_schema" {
+			t.Errorf("IntegrationObjects: expected [auth_token, config_schema], got %v", ucItem.IntegrationObjects)
+		}
+	}
+
+	// EffortSignal
+	if ucItem.EffortSignal == nil {
+		t.Fatal("EffortSignal should be populated")
+	}
+	if ucItem.EffortSignal.Mass != 2.5 {
+		t.Errorf("EffortSignal.Mass: expected 2.5, got %.2f", ucItem.EffortSignal.Mass)
+	}
+	if ucItem.EffortSignal.Force != 8.7 {
+		t.Errorf("EffortSignal.Force: expected 8.7 (peak), got %.1f", ucItem.EffortSignal.Force)
+	}
+}
+
+func TestBuildRequirementsDoc_Tier3EmptyOptionals(t *testing.T) {
+	result := &PlanResult{
+		ProblemSpec: map[string]any{"name": "empty_test"},
+		Coordinates: []CoordinateSpec{
+			{Name: "coord1", Mass: 1.0, Damping: 1.0},
+		},
+		DiscoveredCoordinates: []DiscoveredCoordinate{
+			{CoordinateSpec: CoordinateSpec{Name: "coord1"}, LatentIndex: 0},
+		},
+		CoordinateFeatures: map[string]*CoordinateFeatures{
+			"coord1": {
+				CoordinateName: "coord1",
+				Scored: []ScoredFeature{
+					{FeatureTuple: FeatureTuple{Service: "svc", AssetType: AssetUseCase, Identifier: "UC1", Detail: "Use case", Verb: "run"}, Score: 0.5},
+				},
+				ByType: map[AssetType][]ScoredFeature{},
+			},
+		},
+		// No UseCaseMetadata, no Couplings, no Trajectory
+	}
+
+	doc := BuildRequirementsDoc(result, DefaultAggregationSchema())
+
+	for _, cr := range doc.Coordinates {
+		for _, item := range cr.Items {
+			if item.AssetType == string(AssetUseCase) {
+				if item.Solution != "" {
+					t.Error("Solution should be empty when no metadata")
+				}
+				if item.MVPComposition != nil {
+					t.Error("MVPComposition should be nil when no graph")
+				}
+				if len(item.IntegrationObjects) != 0 {
+					t.Error("IntegrationObjects should be empty when no couplings")
+				}
+				if item.EffortSignal == nil {
+					t.Error("EffortSignal should still be populated (mass from coord)")
+				} else if item.EffortSignal.Force != 0 {
+					t.Error("EffortSignal.Force should be 0 when no trajectory")
+				}
+			}
+		}
+	}
 }

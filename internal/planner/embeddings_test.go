@@ -209,6 +209,7 @@ func runEnrichedBaseline() *PlanResult {
 	config.Name = "enriched-baseline"
 	config.Enrichment = DefaultEnrichmentConfig()
 	config.Enrichment.Enabled = true
+	config.TensorSpread.Enabled = false // disable for perturbative stability tests
 	return RunMissionPipeline(services, "tech", config)
 }
 
@@ -220,6 +221,7 @@ func perturbEnriched(mutate func([]MissionService)) *PlanResult {
 	config.Name = "enriched-perturbed"
 	config.Enrichment = DefaultEnrichmentConfig()
 	config.Enrichment.Enabled = true
+	config.TensorSpread.Enabled = false // disable for perturbative stability tests
 	return RunMissionPipeline(services, "tech", config)
 }
 

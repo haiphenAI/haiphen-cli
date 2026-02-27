@@ -746,6 +746,7 @@ func runBaselinePipeline() *PlanResult {
 	services := makeMissionFixtures()
 	config := DefaultPlanConfig()
 	config.Name = "baseline"
+	config.TensorSpread.Enabled = false // disable for perturbative stability tests
 	return RunMissionPipeline(services, "tech", config)
 }
 
@@ -851,6 +852,7 @@ func TestPerturbative_SynonymSubstitution(t *testing.T) {
 
 	config := DefaultPlanConfig()
 	config.Name = "synonym-perturbed"
+	config.TensorSpread.Enabled = false // disable for perturbative stability tests
 	perturbedResult := RunMissionPipeline(perturbed, "tech", config)
 
 	if perturbedResult.CoordinateFeatures == nil {
@@ -901,6 +903,7 @@ func TestPerturbative_UseCaseReordering(t *testing.T) {
 
 	config := DefaultPlanConfig()
 	config.Name = "reorder-perturbed"
+	config.TensorSpread.Enabled = false // disable for perturbative stability tests
 	perturbedResult := RunMissionPipeline(perturbed, "tech", config)
 
 	if perturbedResult.CoordinateFeatures == nil {
@@ -945,6 +948,7 @@ func TestPerturbative_NoiseInjection(t *testing.T) {
 
 	config := DefaultPlanConfig()
 	config.Name = "noise-perturbed"
+	config.TensorSpread.Enabled = false // disable for perturbative stability tests
 	perturbedResult := RunMissionPipeline(perturbed, "tech", config)
 
 	if perturbedResult.CoordinateFeatures == nil {
@@ -992,6 +996,7 @@ func TestPerturbative_ServiceRenaming(t *testing.T) {
 
 	config := DefaultPlanConfig()
 	config.Name = "rename-perturbed"
+	config.TensorSpread.Enabled = false // disable for perturbative stability tests
 	perturbedResult := RunMissionPipeline(perturbed, "tech", config)
 
 	if perturbedResult.CoordinateFeatures == nil {

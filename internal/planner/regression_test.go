@@ -97,9 +97,9 @@ func TestCheckConvergence_FirstIteration(t *testing.T) {
 func TestSuggestRankAdjustment_LowVariance(t *testing.T) {
 	// Spectrum where rank=1 explains very little
 	spectra := map[string][]float64{
-		"s": {3.0, 2.5, 2.0, 1.5, 1.0},
-		"a": {4.0, 3.0, 2.0, 1.0},
-		"o": {5.0, 4.0, 3.0, 2.0, 1.0, 0.5},
+		"services": {3.0, 2.5, 2.0, 1.5, 1.0},
+		"actions":  {4.0, 3.0, 2.0, 1.0},
+		"objects":  {5.0, 4.0, 3.0, 2.0, 1.0, 0.5},
 	}
 	current := [3]int{1, 1, 1}
 	dims := [3]int{5, 4, 6}
@@ -119,9 +119,9 @@ func TestSuggestRankAdjustment_LowVariance(t *testing.T) {
 func TestSuggestRankAdjustment_HighVariance(t *testing.T) {
 	// Spectrum where first value dominates heavily
 	spectra := map[string][]float64{
-		"s": {10.0, 0.1, 0.01},
-		"a": {10.0, 0.1, 0.01},
-		"o": {10.0, 0.1, 0.01},
+		"services": {10.0, 0.1, 0.01},
+		"actions":  {10.0, 0.1, 0.01},
+		"objects":  {10.0, 0.1, 0.01},
 	}
 	current := [3]int{3, 3, 3}
 	dims := [3]int{3, 3, 3}
@@ -140,9 +140,9 @@ func TestSuggestRankAdjustment_HighVariance(t *testing.T) {
 
 func TestSuggestRankAdjustment_Clamping(t *testing.T) {
 	spectra := map[string][]float64{
-		"s": {3.0, 2.5, 2.0},
-		"a": {4.0, 3.0},
-		"o": {10.0, 0.01},
+		"services": {3.0, 2.5, 2.0},
+		"actions":  {4.0, 3.0},
+		"objects":  {10.0, 0.01},
 	}
 
 	// Test upper clamping: try to increase beyond dim

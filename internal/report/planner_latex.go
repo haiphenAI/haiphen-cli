@@ -99,6 +99,40 @@ func MermaidToTikZ(mermaid string) string {
 	return b.String()
 }
 
+// ParseMermaidBlocks extracts Mermaid code blocks from a markdown string,
+// keyed by the most recent ## heading. Returns map[sectionName]→mermaidCode.
+func ParseMermaidBlocks(md string) map[string]string {
+	result := make(map[string]string)
+	lines := strings.Split(md, "\n")
+	currentSection := ""
+	inMermaid := false
+	var mermaidBuf strings.Builder
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			currentSection = strings.TrimSpace(strings.TrimPrefix(trimmed, "## "))
+			continue
+		}
+		if trimmed == "```mermaid" {
+			inMermaid = true
+			mermaidBuf.Reset()
+			continue
+		}
+		if inMermaid && trimmed == "```" {
+			inMermaid = false
+			if currentSection != "" {
+				result[currentSection] = strings.TrimSpace(mermaidBuf.String())
+			}
+			continue
+		}
+		if inMermaid {
+			mermaidBuf.WriteString(line + "\n")
+		}
+	}
+	return result
+}
+
 // RequirementsToLaTeX renders a RequirementsDoc as LaTeX sections.
 // An optional TrajectoryData adds a Solver Dynamics section.
 func RequirementsToLaTeX(doc *planner.RequirementsDoc, trajectory ...*planner.TrajectoryData) string {
@@ -282,11 +316,13 @@ func RequirementsToLaTeX(doc *planner.RequirementsDoc, trajectory ...*planner.Tr
 
 // PlanReportContext holds all data needed to render a plan report.
 type PlanReportContext struct {
-	EntityName string
-	Problem    string
-	Solution   string
-	Services   map[string]float64 // service key → score
-	Findings   map[string]string  // service key → finding description
+	EntityName     string
+	Problem        string
+	Solution       string
+	Services       map[string]float64 // service key → score
+	Findings       map[string]string  // service key → finding description
+	EntityContext  string             // crawled text snippet for abstract/intro enrichment
+	MermaidDiagrams map[string]string // section name → mermaid code (from architecture.md)
 }
 
 // humanizeWorkstream converts snake_case display names to Title Case.
@@ -301,68 +337,65 @@ func humanizeWorkstream(s string) string {
 	return strings.Join(words, " ")
 }
 
-// serviceLabel returns the human-friendly label for a service key.
-func serviceLabel(key string) string {
-	labels := map[string]string{
-		"secure": "Secure", "network": "Network", "graph": "Graph",
-		"risk": "Risk", "causal": "Causal", "supply": "Supply",
-		"platform": "Platform", "prospect": "Prospect",
-	}
-	if l, ok := labels[key]; ok {
-		return l
-	}
-	if len(key) > 0 {
-		return strings.ToUpper(key[:1]) + key[1:]
-	}
-	return key
+// ServiceMeta holds display metadata for a Haiphen service.
+type ServiceMeta struct {
+	Label string // Human-friendly display name
+	Color string // LaTeX color name (from haiphen palette)
+	Desc  string // Short description (pre-escaped for LaTeX)
 }
+
+// serviceRegistry is the single source of truth for service display metadata.
+// Add new services here — all rendering (TikZ pipeline, tables, branding) reads from this.
+var serviceRegistry = map[string]ServiceMeta{
+	"secure":   {Label: "Secure", Color: "haiphenRed", Desc: "CVE matching \\& vulnerability assessment"},
+	"network":  {Label: "Network", Color: "haiphenBlue", Desc: "Protocol analysis \\& traffic inspection"},
+	"graph":    {Label: "Graph", Color: "haiphenPurple", Desc: "Entity intelligence \\& relationship mapping"},
+	"risk":     {Label: "Risk", Color: "haiphenAmber", Desc: "Monte Carlo risk simulation \\& VaR"},
+	"causal":   {Label: "Causal", Color: "haiphenTeal", Desc: "DAG builder \\& root-cause inference"},
+	"supply":   {Label: "Supply", Color: "haiphenBlue", Desc: "Counterparty risk scoring"},
+	"platform": {Label: "Platform", Color: "haiphenBlue", Desc: "Brokerage integration \\& trade execution"},
+	"prospect": {Label: "Prospect", Color: "haiphenPurple", Desc: "Automated infrastructure research"},
+}
+
+// servicePipelineOrder defines the left-to-right rendering order for the TikZ pipeline.
+// Services not in this list are appended at the end in alphabetical order.
+var servicePipelineOrder = []string{"secure", "network", "causal", "risk", "graph", "supply", "platform", "prospect"}
+
+// getServiceMeta returns metadata for a service key, with auto-generated fallbacks
+// for services not in the registry (so new services render without code changes).
+func getServiceMeta(key string) ServiceMeta {
+	if m, ok := serviceRegistry[key]; ok {
+		return m
+	}
+	// Auto-generate: capitalize key as label, default color, empty desc
+	label := key
+	if len(key) > 0 {
+		label = strings.ToUpper(key[:1]) + key[1:]
+	}
+	return ServiceMeta{Label: label, Color: "haiphenBlue", Desc: ""}
+}
+
+// serviceLabel returns the human-friendly label for a service key.
+func serviceLabel(key string) string { return getServiceMeta(key).Label }
 
 // serviceColor returns the LaTeX color for a service key.
-func serviceColor(key string) string {
-	colors := map[string]string{
-		"secure": "haiphenRed", "network": "haiphenBlue", "graph": "haiphenPurple",
-		"risk": "haiphenAmber", "causal": "haiphenTeal", "supply": "haiphenBlue",
-		"platform": "haiphenBlue", "prospect": "haiphenPurple",
-	}
-	if c, ok := colors[key]; ok {
-		return c
-	}
-	return "haiphenBlue"
-}
+func serviceColor(key string) string { return getServiceMeta(key).Color }
 
 // serviceDesc returns a short description for a service key.
-func serviceDesc(key string) string {
-	descs := map[string]string{
-		"secure":   "CVE matching \\& vulnerability assessment",
-		"network":  "Protocol analysis \\& traffic inspection",
-		"graph":    "Entity intelligence \\& relationship mapping",
-		"risk":     "Monte Carlo risk simulation \\& VaR",
-		"causal":   "DAG builder \\& root-cause inference",
-		"supply":   "Counterparty risk scoring",
-		"platform": "Brokerage integration \\& trade execution",
-		"prospect": "Automated infrastructure research",
-	}
-	if d, ok := descs[key]; ok {
-		return d
-	}
-	return ""
-}
+func serviceDesc(key string) string { return getServiceMeta(key).Desc }
 
-// RenderPlanReport generates a professional, client-meeting-ready LaTeX document.
-// The report is narrative-driven: problem playback → solution expansion → build phases
-// with CLI tooling highlighted → tangible deliverables → summary.
+// RenderPlanReport generates a 4-page, two-column implementation proposal
+// matching the professional density of the prospect security report.
+// No solver internals — this is a client teaser, not a technical document.
 func RenderPlanReport(entityName string, doc *planner.RequirementsDoc, traj *planner.TrajectoryData, ctx ...*PlanReportContext) string {
 	var b strings.Builder
 	date := time.Now().Format("2006-01-02")
 
-	// Extract context if provided
 	var pctx *PlanReportContext
 	if len(ctx) > 0 && ctx[0] != nil {
 		pctx = ctx[0]
 	}
-
-	problem := ""
-	solution := ""
+	problem, solution := "", ""
 	if pctx != nil {
 		problem = pctx.Problem
 		solution = pctx.Solution
@@ -371,79 +404,9 @@ func RenderPlanReport(entityName string, doc *planner.RequirementsDoc, traj *pla
 		}
 	}
 
-	// ─── Preamble ───
-	b.WriteString(`\documentclass[11pt]{article}
-\usepackage[margin=1in,top=1.2in,bottom=1in]{geometry}
-\usepackage{tikz}
-\usetikzlibrary{positioning}
-\usepackage{pgfplots}
-\pgfplotsset{compat=1.18}
-\usepackage{booktabs}
-\usepackage{hyperref}
-\usepackage{fancyhdr}
-\usepackage{xcolor}
-\usepackage{lastpage}
-\usepackage{enumitem}
-\usepackage{tabularx}
-\usepackage{graphicx}
-\usepackage{amsmath}
-\usepackage[T1]{fontenc}
-\usepackage{lmodern}
-
-\definecolor{haiphenBlue}{HTML}{5A9BD4}
-\definecolor{haiphenTeal}{HTML}{10B981}
-\definecolor{haiphenPurple}{HTML}{8B5CF6}
-\definecolor{haiphenAmber}{HTML}{F59E0B}
-\definecolor{haiphenRed}{HTML}{EF4444}
-\definecolor{haiphenBg}{HTML}{F8FAFC}
-\definecolor{haiphenGray}{HTML}{64748B}
-\definecolor{cmdBg}{HTML}{1E293B}
-\definecolor{cmdText}{HTML}{E2E8F0}
-
-\pagestyle{fancy}
-\fancyhf{}
-\fancyhead[L]{\small\textcolor{haiphenBlue}{\textbf{Haiphen Intelligence Platform}}}
-\fancyhead[R]{\small\textcolor{haiphenGray}{Confidential --- ` + EscapeLatex(entityName) + `}}
-\fancyfoot[C]{\small Page \thepage\ of \pageref{LastPage}}
-\renewcommand{\headrulewidth}{0.4pt}
-\renewcommand{\footrulewidth}{0pt}
-
-\hypersetup{colorlinks=true,linkcolor=haiphenBlue,urlcolor=haiphenBlue}
-
-% CLI command box (plain LaTeX)
-\newsavebox{\cliboxcontent}
-\newenvironment{clibox}{%
-  \begin{lrbox}{\cliboxcontent}\begin{minipage}{\dimexpr\textwidth-12pt}%
-  \ttfamily\small\color{cmdText}%
-}{%
-  \end{minipage}\end{lrbox}%
-  \par\vspace{4pt}\noindent\colorbox{cmdBg}{\usebox{\cliboxcontent}}\par\vspace{4pt}%
-}
-
-`)
-	b.WriteString("\\begin{document}\n\n")
-
-	// ─── COVER PAGE ───
-	b.WriteString("\\thispagestyle{empty}\n")
-	b.WriteString("\\vspace*{2cm}\n")
-	b.WriteString("\\begin{center}\n\n")
-
-	b.WriteString("\\IfFileExists{robot_haiphen.png}{%\n")
-	b.WriteString("  \\includegraphics[width=2.5cm]{robot_haiphen}\\\\[16pt]\n")
-	b.WriteString("}{%\n")
-	b.WriteString("  \\vspace{2.5cm}\\\\[16pt]\n")
-	b.WriteString("}\n\n")
-
-	b.WriteString("{\\LARGE\\textbf{Implementation Proposal}}\\\\[8pt]\n")
-	b.WriteString(fmt.Sprintf("{\\Large\\textcolor{haiphenBlue}{%s}}\\\\[12pt]\n", EscapeLatex(entityName)))
-	b.WriteString("\\rule{0.6\\textwidth}{0.5pt}\\\\[12pt]\n")
-	b.WriteString(fmt.Sprintf("{\\normalsize Prepared by the Haiphen Intelligence Platform}\\\\[4pt]\n"))
-	b.WriteString(fmt.Sprintf("{\\normalsize %s}\\\\[4pt]\n", date))
-	b.WriteString("{\\small\\textcolor{haiphenGray}{Confidential}}\\\\[30pt]\n\n")
-
-	// Cover summary stats
+	// Count assets
+	nCLI, nAPI, nWebhook, nFeature, nUseCase := 0, 0, 0, 0, 0
 	if doc != nil {
-		nCLI, nAPI, nWebhook, nFeature, nUseCase := 0, 0, 0, 0, 0
 		for _, coord := range doc.Coordinates {
 			for _, item := range coord.Items {
 				switch item.AssetType {
@@ -460,402 +423,450 @@ func RenderPlanReport(entityName string, doc *planner.RequirementsDoc, traj *pla
 				}
 			}
 		}
-		b.WriteString("\\begin{tabular}{cccc}\n")
-		b.WriteString(fmt.Sprintf("{\\Large\\textbf{%d}} & {\\Large\\textbf{%d}} & {\\Large\\textbf{%d}} & {\\Large\\textbf{%d}} \\\\\n",
-			len(doc.Coordinates), nCLI+nAPI, nFeature, nUseCase))
-		b.WriteString("Workstreams & CLI/API Tools & Features & Use Cases \\\\\n")
-		b.WriteString("\\end{tabular}\\\\[20pt]\n\n")
+	}
+	nWorkstreams := 0
+	if doc != nil {
+		nWorkstreams = len(doc.Coordinates)
 	}
 
-	b.WriteString("\\end{center}\n")
-	b.WriteString("\\newpage\n\n")
-
-	b.WriteString("\\tableofcontents\n\\newpage\n\n")
-
-	// ─── SECTION 1: EXECUTIVE SUMMARY ───
-	b.WriteString("\\section{Executive Summary}\n\n")
-
-	if problem != "" {
-		b.WriteString("\\subsection{The Challenge}\n\n")
-		b.WriteString(fmt.Sprintf("%s\n\n", EscapeLatex(problem)))
+	// Sort services by score
+	type svcEntry struct {
+		key   string
+		score float64
 	}
-
-	if solution != "" {
-		b.WriteString("\\subsection{Proposed Solution}\n\n")
-		b.WriteString(fmt.Sprintf("%s\n\n", EscapeLatex(solution)))
-	}
-
-	// Matched services overview
-	if pctx != nil && len(pctx.Services) > 0 {
-		b.WriteString("\\subsection{Platform Capabilities Engaged}\n\n")
-		b.WriteString(fmt.Sprintf("The Haiphen platform matched %d services to address this challenge. ", len(pctx.Services)))
-		b.WriteString("Each service contributes a distinct analytical capability:\n\n")
-
-		// Sort services by score descending
-		type svcEntry struct {
-			key   string
-			score float64
-		}
-		var svcs []svcEntry
+	var svcs []svcEntry
+	if pctx != nil {
 		for k, v := range pctx.Services {
 			svcs = append(svcs, svcEntry{k, v})
 		}
 		sort.Slice(svcs, func(i, j int) bool { return svcs[i].score > svcs[j].score })
+	}
 
-		b.WriteString("\\begin{tabularx}{\\textwidth}{llX}\n")
+	// ─── Preamble (identical to report.tex.tmpl) ───
+	b.WriteString(`\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in,top=1in,bottom=0.8in]{geometry}
+\usepackage{tikz}
+\usetikzlibrary{positioning,backgrounds}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{lastpage}
+\usepackage{enumitem}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{amsmath}
+
+\definecolor{haiphenBlue}{HTML}{5A9BD4}
+\definecolor{haiphenTeal}{HTML}{10B981}
+\definecolor{haiphenPurple}{HTML}{8B5CF6}
+\definecolor{haiphenAmber}{HTML}{F59E0B}
+\definecolor{haiphenRed}{HTML}{EF4444}
+\definecolor{haiphenBg}{HTML}{F8FAFC}
+\definecolor{haiphenGray}{HTML}{64748B}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textcolor{haiphenBlue}{\textbf{Haiphen Intelligence Platform}}}
+\fancyhead[R]{\small\textcolor{gray}{Confidential}}
+\fancyfoot[C]{\small Page \thepage\ of \pageref{LastPage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\hypersetup{colorlinks=true,linkcolor=haiphenBlue,urlcolor=haiphenBlue}
+
+\begin{document}
+
+`)
+
+	// ─── PAGE 1: Title + Abstract + Introduction (full-width header, then two-col) ───
+	b.WriteString("\\twocolumn[{%\n\\begin{center}\n")
+	b.WriteString(fmt.Sprintf("{\\LARGE\\textbf{Implementation Proposal}}\\\\[4pt]\n"))
+	b.WriteString(fmt.Sprintf("{\\Large\\textcolor{haiphenBlue}{%s}}\\\\[6pt]\n", EscapeLatex(entityName)))
+	b.WriteString(fmt.Sprintf("{\\small Haiphen Intelligence Platform \\quad|\\quad %s}\\\\[2pt]\n", date))
+	b.WriteString(fmt.Sprintf("{\\small\\textcolor{gray}{%d workstreams, %d tools, %d features, %d use cases}}\\\\[8pt]\n",
+		nWorkstreams, nCLI+nAPI+nWebhook, nFeature, nUseCase))
+	b.WriteString("\\end{center}\n\n")
+
+	// Abstract
+	b.WriteString("\\noindent\\fcolorbox{haiphenBlue}{haiphenBg}{\\parbox{\\dimexpr\\textwidth-2\\fboxsep-2\\fboxrule}{%\n")
+	b.WriteString(fmt.Sprintf("\\small\\textbf{Abstract.} This proposal outlines an implementation plan for %s", EscapeLatex(entityName)))
+	if pctx != nil && pctx.EntityContext != "" {
+		snippet := firstTwoSentences(pctx.EntityContext)
+		if snippet != "" {
+			b.WriteString(fmt.Sprintf(". %s", EscapeLatex(snippet)))
+		}
+	}
+	if problem != "" {
+		b.WriteString(fmt.Sprintf(", addressing the challenge of %s", EscapeLatex(strings.ToLower(firstSentence(problem)))))
+	}
+	b.WriteString(fmt.Sprintf(". The Haiphen platform matched %d services across %d workstreams, ",
+		len(svcs), nWorkstreams))
+	b.WriteString(fmt.Sprintf("yielding %d actionable deliverables including %d CLI commands, %d API integrations, ",
+		nCLI+nAPI+nWebhook+nFeature+nUseCase, nCLI, nAPI))
+	b.WriteString(fmt.Sprintf("and %d production features. ", nFeature))
+	if solution != "" {
+		b.WriteString(fmt.Sprintf("The proposed solution delivers %s ", EscapeLatex(strings.ToLower(firstSentence(solution)))))
+	}
+	b.WriteString("All workstreams are immediately actionable via the Haiphen CLI.\n")
+	b.WriteString("}}\\\\[10pt]\n")
+	b.WriteString("}]\n\n")
+
+	// Introduction — problem + solution prose
+	b.WriteString("\\section{Introduction}\n\n")
+	if problem != "" {
+		b.WriteString(fmt.Sprintf("%s\n\n", EscapeLatex(problem)))
+	}
+	if solution != "" {
+		b.WriteString(fmt.Sprintf("Haiphen proposes: %s\n\n", EscapeLatex(solution)))
+	}
+
+	// Target profile table
+	b.WriteString("\\subsection{Engagement Profile}\n")
+	b.WriteString("\\begin{tabularx}{\\columnwidth}{lX}\n")
+	b.WriteString(fmt.Sprintf("\\textbf{Client} & %s \\\\\n", EscapeLatex(entityName)))
+	b.WriteString(fmt.Sprintf("\\textbf{Workstreams} & %d \\\\\n", nWorkstreams))
+	b.WriteString(fmt.Sprintf("\\textbf{Deliverables} & %d total \\\\\n", nCLI+nAPI+nWebhook+nFeature+nUseCase))
+	b.WriteString(fmt.Sprintf("\\textbf{Services} & %d matched \\\\\n", len(svcs)))
+	b.WriteString("\\end{tabularx}\n\n")
+
+	// Service pipeline figure
+	if len(svcs) > 0 {
+		b.WriteString("\\subsection{Service Coverage}\n\n")
+		// TikZ pipeline — same style as report.tex.tmpl
+		b.WriteString("\\begin{center}\n")
+		b.WriteString("\\begin{tikzpicture}[\n")
+		b.WriteString("  node distance=0.3cm,\n")
+		b.WriteString("  svcbox/.style={draw,rounded corners=2pt,minimum width=1.1cm,minimum height=0.7cm,font=\\tiny\\bfseries,align=center},\n")
+		b.WriteString("]\n")
+
+		// Build ordered service keys: pipeline order first, then any extras alphabetically
+		matchedKeys := make(map[string]bool)
+		for _, s := range svcs {
+			matchedKeys[s.key] = true
+		}
+		var orderedKeys []string
+		for _, k := range servicePipelineOrder {
+			if matchedKeys[k] {
+				orderedKeys = append(orderedKeys, k)
+			}
+		}
+		// Append any matched services not in the pipeline order
+		var extraKeys []string
+		for _, s := range svcs {
+			found := false
+			for _, k := range servicePipelineOrder {
+				if s.key == k {
+					found = true
+					break
+				}
+			}
+			if !found {
+				extraKeys = append(extraKeys, s.key)
+			}
+		}
+		sort.Strings(extraKeys)
+		orderedKeys = append(orderedKeys, extraKeys...)
+
+		prevNode := ""
+		nodeIdx := 0
+		for _, key := range orderedKeys {
+			score := 0.0
+			for _, s := range svcs {
+				if s.key == key {
+					score = s.score
+					break
+				}
+			}
+			meta := getServiceMeta(key)
+			nodeID := fmt.Sprintf("s%d", nodeIdx)
+			pos := ""
+			if prevNode != "" {
+				pos = fmt.Sprintf(",right=of %s", prevNode)
+			}
+			scoreStr := fmt.Sprintf("%.0f\\%%", score*100)
+			if score >= 1.0 {
+				scoreStr = fmt.Sprintf("%.0f", score)
+			}
+			b.WriteString(fmt.Sprintf("  \\node[svcbox,fill=%s!15%s] (%s) {%s\\\\%s};\n",
+				meta.Color, pos, nodeID, meta.Label, scoreStr))
+			if prevNode != "" {
+				b.WriteString(fmt.Sprintf("  \\draw[->,thick,haiphenBlue] (%s) -- (%s);\n", prevNode, nodeID))
+			}
+			prevNode = nodeID
+			nodeIdx++
+		}
+		b.WriteString("\\end{tikzpicture}\n")
+		b.WriteString("\\end{center}\n\n")
+
+		// Service detail table
+		b.WriteString("\\begin{tabularx}{\\columnwidth}{lrX}\n")
 		b.WriteString("\\toprule\n")
-		b.WriteString("\\textbf{Service} & \\textbf{Relevance} & \\textbf{Application} \\\\\n")
+		b.WriteString("\\textbf{Service} & \\textbf{Score} & \\textbf{Finding} \\\\\n")
 		b.WriteString("\\midrule\n")
 		for _, s := range svcs {
 			finding := ""
-			if pctx.Findings != nil {
+			if pctx != nil && pctx.Findings != nil {
 				finding = pctx.Findings[s.key]
 			}
+			// Truncate finding to first sentence for density
+			finding = firstSentence(finding)
 			if finding == "" {
 				finding = serviceDesc(s.key)
 			}
-			b.WriteString(fmt.Sprintf("\\textcolor{%s}{\\textbf{%s}} & %.0f\\%% & %s \\\\\n",
-				serviceColor(s.key), serviceLabel(s.key), s.score*100, EscapeLatex(finding)))
+			scoreStr := fmt.Sprintf("%.0f\\%%", s.score*100)
+			if s.score >= 1.0 {
+				scoreStr = fmt.Sprintf("%.0f", s.score)
+			}
+			b.WriteString(fmt.Sprintf("\\textcolor{%s}{\\textbf{%s}} & %s & %s \\\\\n",
+				serviceColor(s.key), serviceLabel(s.key), scoreStr, EscapeLatex(finding)))
 		}
 		b.WriteString("\\bottomrule\n")
 		b.WriteString("\\end{tabularx}\n\n")
 	}
 
+	// ─── System Overview figure (from coordinates + couplings) ───
 	if doc != nil && len(doc.Coordinates) > 0 {
-		b.WriteString("\\subsection{Scope}\n\n")
-		b.WriteString(fmt.Sprintf("This proposal covers %d implementation workstreams comprising %d deliverables:\n\n",
-			len(doc.Coordinates), doc.Provenance.RequirementCount))
-		b.WriteString("\\begin{enumerate}[nosep]\n")
-		for _, coord := range doc.Coordinates {
-			name := humanizeWorkstream(coord.DisplayName)
-			nItems := len(coord.Items)
-			nTools := len(coord.Tools)
-			b.WriteString(fmt.Sprintf("  \\item \\textbf{%s} --- %d requirements, %d tools\n",
-				EscapeLatex(name), nItems, nTools))
-		}
-		b.WriteString("\\end{enumerate}\n\n")
+		b.WriteString(renderSystemOverviewTikZ(doc))
+		b.WriteString(renderCouplingsList(doc))
 	}
 
-	// ─── SECTION 2: SOLUTION ARCHITECTURE ───
-	if doc != nil && len(doc.Coordinates) > 0 {
-		b.WriteString("\\section{Solution Architecture}\n\n")
+	// ─── PAGE 2: Workstreams + Key Deliverables ───
+	b.WriteString("\\section{Workstreams}\n\n")
 
-		for i, coord := range doc.Coordinates {
+	if doc != nil {
+		for _, coord := range doc.Coordinates {
 			name := humanizeWorkstream(coord.DisplayName)
-			b.WriteString(fmt.Sprintf("\\subsection{%s}\n\n", EscapeLatex(name)))
+			b.WriteString(fmt.Sprintf("\\subsection{%s}\n", EscapeLatex(name)))
 
-			// Collect use-case items (tier 3) as the description of this workstream
-			var useCases []planner.RequirementItem
+			// Use case descriptions (tier 3) — these are the meaty content
 			for _, item := range coord.Items {
 				if item.AssetType == "use_case" && item.Description != "" && item.Description != item.Title {
-					useCases = append(useCases, item)
+					b.WriteString(fmt.Sprintf("\\paragraph{%s} %s\n\n",
+						EscapeLatex(item.Title), EscapeLatex(item.Description)))
 				}
 			}
 
-			if len(useCases) > 0 {
-				for _, uc := range useCases {
-					b.WriteString(fmt.Sprintf("\\textbf{%s.} %s\n\n",
-						EscapeLatex(uc.Title), EscapeLatex(uc.Description)))
-					if uc.Solution != "" {
-						b.WriteString(fmt.Sprintf("\\textit{%s}\n\n", EscapeLatex(uc.Solution)))
-					}
-				}
-			}
-
-			// CLI tools for this workstream
-			var cliTools []planner.ToolSpec
-			var apiTools []planner.ToolSpec
-			var webhookTools []planner.ToolSpec
+			// Compact CLI + tooling list
+			var cliCmds []string
 			for _, t := range coord.Tools {
-				switch t.ToolType {
-				case planner.ToolCLI:
-					cliTools = append(cliTools, t)
-				case planner.ToolAPI:
-					apiTools = append(apiTools, t)
-				case planner.ToolWebhook:
-					webhookTools = append(webhookTools, t)
+				if t.ToolType == planner.ToolCLI && t.Invocation != "" {
+					cliCmds = append(cliCmds, t.Invocation)
 				}
 			}
-
-			if len(cliTools) > 0 {
-				b.WriteString("\\paragraph{CLI Tooling}\n")
-				b.WriteString("The following commands power this workstream:\n\n")
-				b.WriteString("\\begin{clibox}\n")
-				for j, t := range cliTools {
-					b.WriteString(fmt.Sprintf("\\$ %s", EscapeLatex(t.Invocation)))
-					if j < len(cliTools)-1 {
-						b.WriteString(" \\\\\n")
-					} else {
-						b.WriteString("\n")
+			if len(cliCmds) > 0 {
+				b.WriteString("\\textit{CLI:} ")
+				for i, cmd := range cliCmds {
+					if i > 0 {
+						b.WriteString(", ")
 					}
+					b.WriteString(fmt.Sprintf("\\texttt{%s}", EscapeLatex(cmd)))
 				}
-				b.WriteString("\\end{clibox}\n\n")
+				b.WriteString("\n\n")
 			}
 
-			if len(apiTools) > 0 {
-				b.WriteString("\\paragraph{API Endpoints}\n")
-				b.WriteString("\\begin{itemize}[nosep,leftmargin=*]\n")
-				for _, t := range apiTools {
-					desc := t.Description
-					if desc == "" || desc == t.Name {
-						desc = t.Invocation
-					}
-					b.WriteString(fmt.Sprintf("  \\item \\texttt{%s}\n", EscapeLatex(t.Name)))
+			// Feature count summary
+			nF, nW := 0, 0
+			for _, t := range coord.Tools {
+				if t.ToolType == planner.ToolWebhook {
+					nW++
+				} else if t.ToolType == planner.ToolComposite {
+					nF++
 				}
-				b.WriteString("\\end{itemize}\n\n")
 			}
-
-			if len(webhookTools) > 0 {
-				b.WriteString("\\paragraph{Event Webhooks}\n")
-				b.WriteString("Real-time event streams delivered to your infrastructure:\n\n")
-				b.WriteString("\\begin{itemize}[nosep,leftmargin=*]\n")
-				for _, t := range webhookTools {
-					b.WriteString(fmt.Sprintf("  \\item \\texttt{%s}\n", EscapeLatex(t.Name)))
+			if nF > 0 || nW > 0 {
+				parts := []string{}
+				if nF > 0 {
+					parts = append(parts, fmt.Sprintf("%d features", nF))
 				}
-				b.WriteString("\\end{itemize}\n\n")
-			}
-
-			if i < len(doc.Coordinates)-1 {
-				b.WriteString("\\medskip\n")
+				if nW > 0 {
+					parts = append(parts, fmt.Sprintf("%d webhooks", nW))
+				}
+				b.WriteString(fmt.Sprintf("\\textit{Includes %s.}\n\n", strings.Join(parts, ", ")))
 			}
 		}
 	}
 
-	// ─── SECTION 3: BUILD PLAN (phased by tier) ───
-	if doc != nil {
-		b.WriteString("\\section{Build Plan}\n\n")
-		b.WriteString("Implementation follows a tiered progression. Each phase builds on the previous, ")
-		b.WriteString("with CLI commands available at every stage to verify progress and begin using the platform immediately.\n\n")
-
-		// Collect items by tier across all coordinates
-		tierItems := map[int][]struct {
-			item      planner.RequirementItem
-			workstream string
-		}{}
-		for _, coord := range doc.Coordinates {
-			wsName := humanizeWorkstream(coord.DisplayName)
-			for _, item := range coord.Items {
-				tierItems[item.Tier] = append(tierItems[item.Tier], struct {
-					item      planner.RequirementItem
-					workstream string
-				}{item, wsName})
-			}
-		}
-
-		phaseNames := map[int]string{
-			0: "Setup \\& Onboarding",
-			1: "Integration \\& Connectivity",
-			2: "Feature Activation",
-			3: "Use Case Delivery",
-		}
-		phaseDescs := map[int]string{
-			0: "Install the Haiphen CLI, authenticate, and connect your infrastructure. These are the foundation commands that every subsequent phase depends on.",
-			1: "Establish live data connections --- API endpoints, webhook subscriptions, and deployment pipelines. Once complete, data flows into the platform automatically.",
-			2: "Activate platform features that process your data streams into actionable intelligence. These are the capabilities that run continuously once enabled.",
-			3: "Full use-case delivery --- the end-to-end workflows that solve the original challenge. Each use case composes the features and integrations from previous phases.",
-		}
-
-		for tier := 0; tier <= 3; tier++ {
-			items, ok := tierItems[tier]
-			if !ok || len(items) == 0 {
-				continue
-			}
-
-			b.WriteString(fmt.Sprintf("\\subsection{Phase %d: %s}\n\n", tier+1, phaseNames[tier]))
-			b.WriteString(fmt.Sprintf("%s\n\n", phaseDescs[tier]))
-
-			// Group CLI-invocable items separately
-			var cliItems, otherItems []struct {
-				item      planner.RequirementItem
-				workstream string
-			}
-			for _, entry := range items {
-				if entry.item.Invocation != "" && (entry.item.AssetType == "cli_command" || entry.item.AssetType == "cloud_deploy") {
-					cliItems = append(cliItems, entry)
-				} else {
-					otherItems = append(otherItems, entry)
-				}
-			}
-
-			if len(cliItems) > 0 {
-				b.WriteString("\\begin{clibox}\n")
-				for j, entry := range cliItems {
-					b.WriteString(fmt.Sprintf("\\$ %s", EscapeLatex(entry.item.Invocation)))
-					if j < len(cliItems)-1 {
-						b.WriteString(" \\\\\n")
-					} else {
-						b.WriteString("\n")
-					}
-				}
-				b.WriteString("\\end{clibox}\n\n")
-			}
-
-			if len(otherItems) > 0 {
-				b.WriteString("\\begin{itemize}[nosep,leftmargin=*]\n")
-				for _, entry := range otherItems {
-					desc := entry.item.Description
-					if desc == "" || desc == entry.item.Title {
-						desc = entry.item.Title
-					}
-					b.WriteString(fmt.Sprintf("  \\item \\textbf{%s}", EscapeLatex(entry.item.Title)))
-					if desc != entry.item.Title {
-						b.WriteString(fmt.Sprintf(" --- %s", EscapeLatex(desc)))
-					}
-					b.WriteString(fmt.Sprintf(" \\hfill\\textcolor{haiphenGray}{\\scriptsize %s}\n",
-						EscapeLatex(humanizeWorkstream(entry.workstream))))
-				}
-				b.WriteString("\\end{itemize}\n\n")
-			}
-		}
+	// ─── Pipeline Architecture: Tier Distribution + Solver Dynamics ───
+	if doc != nil && len(doc.Coordinates) > 0 {
+		b.WriteString("\\subsection{Pipeline Architecture}\n\n")
+		b.WriteString(renderTierDistributionTikZ(doc))
+		b.WriteString(renderTrajectoryProse(traj))
 	}
 
-	// ─── SECTION 4: DELIVERABLES ───
-	if doc != nil {
-		b.WriteString("\\section{Deliverables}\n\n")
-		b.WriteString("The following table enumerates every tangible asset produced by this implementation.\n\n")
+	// ─── PAGE 3: Deliverables table + Implementation path ───
+	b.WriteString("\\section{Deliverables}\n\n")
 
-		// Collect all items with meaningful descriptions
-		type deliverable struct {
-			title      string
-			desc       string
-			assetType  string
-			workstream string
-			tier       int
-		}
-		var deliverables []deliverable
+	if doc != nil {
+		// Tier 2+ items as a compact table
+		b.WriteString("{\\scriptsize\n")
+		b.WriteString("\\begin{tabular}{llp{2.5cm}}\n")
+		b.WriteString("\\toprule\n")
+		b.WriteString("\\textbf{Asset} & \\textbf{Type} & \\textbf{Description} \\\\\n")
+		b.WriteString("\\midrule\n")
 		for _, coord := range doc.Coordinates {
-			wsName := humanizeWorkstream(coord.DisplayName)
 			for _, item := range coord.Items {
 				if item.Tier < 2 {
-					continue // Tier 0/1 are setup, already covered in Build Plan
+					continue
 				}
 				desc := item.Description
-				if desc == item.Title {
-					desc = ""
+				if desc == item.Title || desc == "" {
+					desc = "---"
 				}
-				deliverables = append(deliverables, deliverable{
-					title:      item.Title,
-					desc:       desc,
-					assetType:  item.AssetType,
-					workstream: wsName,
-					tier:       item.Tier,
-				})
+				if len(desc) > 60 {
+					desc = desc[:57] + "..."
+				}
+				typeLabel := strings.ReplaceAll(item.AssetType, "_", " ")
+				b.WriteString(fmt.Sprintf("%s & %s & %s \\\\\n",
+					EscapeLatex(truncStr(item.Title, 25)), EscapeLatex(typeLabel), EscapeLatex(desc)))
 			}
 		}
+		b.WriteString("\\bottomrule\n")
+		b.WriteString("\\end{tabular}\n}\n\n")
+	}
 
-		if len(deliverables) > 0 {
-			assetLabel := func(t string) string {
-				labels := map[string]string{
-					"feature": "Feature", "step": "Workflow Step", "use_case": "Use Case",
-					"cli_command": "CLI Command", "api_endpoint": "API Endpoint",
-					"webhook_event": "Webhook", "cloud_deploy": "Deployment",
-				}
-				if l, ok := labels[t]; ok {
-					return l
-				}
-				return strings.ReplaceAll(t, "_", " ")
-			}
+	// Implementation path
+	b.WriteString("\\section{Implementation}\n\n")
+	b.WriteString("Onboarding begins immediately with the Haiphen CLI. ")
+	b.WriteString("All workstreams are accessible from day one:\n\n")
+	b.WriteString("\\begin{itemize}[nosep,leftmargin=*]\n")
+	b.WriteString("\\item \\texttt{brew tap haiphenAI/tap \\&\\& brew install haiphen}\n")
+	b.WriteString("\\item \\texttt{haiphen login}\n")
+	b.WriteString("\\item \\texttt{haiphen broker init}\n")
+	b.WriteString("\\end{itemize}\n\n")
 
-			b.WriteString("{\\small\n")
-			b.WriteString("\\begin{tabularx}{\\textwidth}{lllX}\n")
-			b.WriteString("\\toprule\n")
-			b.WriteString("\\textbf{Deliverable} & \\textbf{Type} & \\textbf{Workstream} & \\textbf{Description} \\\\\n")
-			b.WriteString("\\midrule\n")
-			for _, d := range deliverables {
-				desc := d.desc
-				if len(desc) > 80 {
-					desc = desc[:77] + "..."
+	if doc != nil {
+		b.WriteString("Once authenticated, the following commands activate each workstream:\n\n")
+		b.WriteString("\\begin{itemize}[nosep,leftmargin=*]\n")
+		seen := map[string]bool{}
+		for _, coord := range doc.Coordinates {
+			for _, t := range coord.Tools {
+				if t.ToolType == planner.ToolCLI && t.Invocation != "" && !seen[t.Invocation] {
+					seen[t.Invocation] = true
+					b.WriteString(fmt.Sprintf("\\item \\texttt{%s}\n", EscapeLatex(t.Invocation)))
 				}
-				b.WriteString(fmt.Sprintf("%s & %s & %s & %s \\\\\n",
-					EscapeLatex(d.title),
-					EscapeLatex(assetLabel(d.assetType)),
-					EscapeLatex(d.workstream),
-					EscapeLatex(desc)))
 			}
-			b.WriteString("\\bottomrule\n")
-			b.WriteString("\\end{tabularx}\n}\n\n")
+		}
+		b.WriteString("\\end{itemize}\n\n")
+	}
+
+	b.WriteString("Your Haiphen account manager will schedule integration workshops to ")
+	b.WriteString("connect live data feeds and configure webhook delivery.\n\n")
+
+	// ─── Key Workstream Details (per-coordinate DAGs via MermaidToTikZ) ───
+	// Full-width on a new page: \twocolumn[{...}] places content spanning both
+	// columns at the top, with two-column text resuming beneath.
+	if pctx != nil && len(pctx.MermaidDiagrams) > 0 && doc != nil {
+		// Pick top coordinate by mass for detail DAG
+		type coordMass struct {
+			name string
+			mass float64
+		}
+		var cms []coordMass
+		for _, cr := range doc.Coordinates {
+			display := cr.DisplayName
+			if display == "" {
+				display = cr.Name
+			}
+			cms = append(cms, coordMass{display, cr.Mass})
+		}
+		sort.Slice(cms, func(i, j int) bool { return cms[i].mass > cms[j].mass })
+
+		// Find top coordinate with a Mermaid diagram
+		for _, cm := range cms {
+			code, ok := pctx.MermaidDiagrams[cm.name]
+			if !ok {
+				continue
+			}
+			filtered := filterMermaidTiers(code, 2) // tier 2+ only (Services, Products)
+			tikz := MermaidToTikZ(filtered)
+			if tikz == "" {
+				continue
+			}
+			name := humanizeWorkstream(cm.name)
+			b.WriteString("\\newpage\n")
+			b.WriteString("\\twocolumn[{%\n")
+			b.WriteString(fmt.Sprintf("\\subsection{Key Workstream: %s}\n", EscapeLatex(name)))
+			b.WriteString("\\begin{center}\n")
+			b.WriteString("\\resizebox{\\textwidth}{!}{\n")
+			b.WriteString(tikz)
+			b.WriteString("}\n")
+			b.WriteString(fmt.Sprintf("\\captionof{figure}{Feature graph: %s (services \\& products).}\n", EscapeLatex(name)))
+			b.WriteString("\\end{center}\n")
+			b.WriteString("\\vspace{0.5em}\n")
+			b.WriteString("}]\n\n")
+			break // one DAG only
 		}
 	}
 
-	// ─── SECTION 5: SUMMARY & NEXT STEPS ───
-	b.WriteString("\\section{Summary \\& Next Steps}\n\n")
-
-	// Playback
-	if problem != "" || solution != "" {
-		b.WriteString("\\noindent\\fcolorbox{haiphenBlue}{haiphenBg}{\\parbox{\\dimexpr\\textwidth-2\\fboxsep-2\\fboxrule}{%\n")
-		b.WriteString("\\textbf{Engagement Summary}\\par\\smallskip\n")
-		if problem != "" {
-			b.WriteString(fmt.Sprintf("\\textbf{Challenge:} %s\\par\\smallskip\n", EscapeLatex(problem)))
-		}
-		if solution != "" {
-			b.WriteString(fmt.Sprintf("\\textbf{Solution:} %s\\par\\smallskip\n", EscapeLatex(solution)))
-		}
-		if doc != nil {
-			var wsNames []string
-			for _, c := range doc.Coordinates {
-				wsNames = append(wsNames, humanizeWorkstream(c.DisplayName))
-			}
-			b.WriteString(fmt.Sprintf("\\textbf{Scope:} %d workstreams (%s) comprising %d deliverables.\n",
-				len(doc.Coordinates), EscapeLatex(strings.Join(wsNames, ", ")), doc.Provenance.RequirementCount))
-		}
-		b.WriteString("}}\\\\[10pt]\n\n")
-	}
-
-	b.WriteString("\\subsection{Getting Started}\n\n")
-	b.WriteString("Begin with the Phase 1 setup commands to onboard onto the Haiphen platform:\n\n")
-	b.WriteString("\\begin{clibox}\n")
-	b.WriteString("\\$ brew tap haiphenAI/tap \\&\\& brew install haiphen \\\\\n")
-	b.WriteString("\\$ haiphen login \\\\\n")
-	b.WriteString("\\$ haiphen broker init\n")
-	b.WriteString("\\end{clibox}\n\n")
-	b.WriteString("Your Haiphen account manager will schedule a follow-up to walk through Phase 2 integration ")
-	b.WriteString("and begin tailoring the platform to your specific infrastructure.\n\n")
-
-	// ─── BRANDING & DISCLAIMER PAGE ───
-	b.WriteString("\\newpage\n")
-	b.WriteString("\\thispagestyle{empty}\n")
-	b.WriteString("\\vspace*{\\fill}\n")
-	b.WriteString("\\begin{center}\n\n")
+	// ─── PAGE 4: Branding ───
+	b.WriteString("\\newpage\n\\onecolumn\n\\thispagestyle{empty}\n\\vspace*{\\fill}\n\\begin{center}\n\n")
 
 	b.WriteString("\\IfFileExists{robot_haiphen.png}{%\n")
 	b.WriteString("  \\includegraphics[width=3cm]{robot_haiphen}\\\\[12pt]\n")
-	b.WriteString("}{%\n")
-	b.WriteString("  \\vspace{3cm}\\\\[12pt]\n")
-	b.WriteString("}\n\n")
+	b.WriteString("}{%\n  \\rule{3cm}{3cm}\\\\[12pt]\n}\n\n")
 
 	b.WriteString("{\\Large\\textbf{Haiphen Intelligence Platform}}\\\\[6pt]\n")
 	b.WriteString("{\\large\\textcolor{haiphenBlue}{Securing Financial Infrastructure at Scale}}\\\\[20pt]\n\n")
 
-	b.WriteString("\\begin{minipage}{0.7\\textwidth}\n")
-	b.WriteString("\\small\\color{haiphenGray}\n")
-	b.WriteString("This proposal was generated by the Haiphen Intelligence Platform.\n")
-	b.WriteString("All analysis is based on the problem description provided during the meeting\n")
-	b.WriteString("and Haiphen's service catalog. No proprietary or privileged information\n")
-	b.WriteString("was accessed during this assessment.\n\n")
+	b.WriteString("\\begin{minipage}{0.7\\textwidth}\n\\small\\color{haiphenGray}\n")
+	b.WriteString("This proposal was generated by the Haiphen Intelligence Platform based on\n")
+	b.WriteString("the problem description provided during a client meeting. All analysis\n")
+	b.WriteString("references Haiphen's service catalog and publicly available infrastructure\n")
+	b.WriteString("data. No proprietary or privileged information was accessed.\n\n")
 	b.WriteString("This document is provided for informational purposes only and does not\n")
-	b.WriteString("constitute legal, financial, or professional advice. Implementation timelines\n")
-	b.WriteString("and deliverables are subject to scoping and mutual agreement.\n")
+	b.WriteString("constitute legal, financial, or professional advice.\n")
 	b.WriteString("\\end{minipage}\\\\[24pt]\n\n")
 
 	b.WriteString("\\href{https://haiphen.io/\\#mission}{\\textcolor{haiphenBlue}{Explore Our Mission \\& Services}}\\\\[6pt]\n")
 	b.WriteString("\\href{mailto:jude@haiphen.io}{\\textcolor{haiphenBlue}{Contact: jude@haiphen.io}}\\\\[6pt]\n")
 	b.WriteString("\\url{https://haiphen.io}\\\\[12pt]\n\n")
 
-	b.WriteString("\\begin{minipage}{0.6\\textwidth}\n")
-	b.WriteString("\\small\n")
-	b.WriteString("\\textbf{Service Index}\\\\[4pt]\n")
-	svcKeys := []string{"secure", "network", "graph", "risk", "causal", "supply"}
-	for _, key := range svcKeys {
+	b.WriteString("\\begin{minipage}{0.6\\textwidth}\n\\small\n\\textbf{Service Index}\\\\[4pt]\n")
+	for _, key := range servicePipelineOrder {
+		meta := getServiceMeta(key)
+		if meta.Desc == "" {
+			continue // skip services with no description (not yet catalogued)
+		}
 		b.WriteString(fmt.Sprintf("\\href{https://haiphen.io/\\#mission:svc-%s}{\\textcolor{%s}{\\textbf{%s}}} --- %s\\\\\n",
-			key, serviceColor(key), serviceLabel(key), serviceDesc(key)))
+			key, meta.Color, meta.Label, meta.Desc))
 	}
-	b.WriteString("\\end{minipage}\n\n")
-
-	b.WriteString("\\end{center}\n")
-	b.WriteString("\\vspace*{\\fill}\n\n")
-
-	b.WriteString("\\end{document}\n")
+	b.WriteString("\\end{minipage}\n\n\\end{center}\n\\vspace*{\\fill}\n\n\\end{document}\n")
 	return b.String()
+}
+
+// firstSentence returns the text up to the first period, or the full string.
+func firstSentence(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.Index(s, ". "); idx > 0 {
+		return s[:idx+1]
+	}
+	if strings.HasSuffix(s, ".") {
+		return s
+	}
+	return s
+}
+
+// firstTwoSentences returns the first two sentences from a text block.
+func firstTwoSentences(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	count := 0
+	for i := 0; i < len(s)-1; i++ {
+		if s[i] == '.' && (s[i+1] == ' ' || s[i+1] == '\n') {
+			count++
+			if count == 2 {
+				return strings.TrimSpace(s[:i+1])
+			}
+		}
+	}
+	// Fewer than 2 sentences — return first sentence
+	return firstSentence(s)
 }
 
 // CoordinateToLaTeX renders one coordinate's features as a LaTeX itemize block.
@@ -876,3 +887,377 @@ func CoordinateToLaTeX(coord planner.CoordinateRequirement) string {
 
 	return b.String()
 }
+
+// renderSystemOverviewTikZ generates a full-width TikZ figure showing coordinates
+// as nodes in a grid, color-coded by mass, with coupling edges.
+func renderSystemOverviewTikZ(doc *planner.RequirementsDoc) string {
+	if doc == nil || len(doc.Coordinates) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("\\begin{figure*}[t]\n\\centering\n")
+	b.WriteString("\\begin{tikzpicture}[node distance=2.5cm,\n")
+	b.WriteString("  coordbox/.style={draw,rounded corners=3pt,minimum width=2.8cm,minimum height=1.2cm,font=\\small,align=center,thick}]\n")
+
+	cols := 3
+	for i, cr := range doc.Coordinates {
+		name := humanizeWorkstream(cr.DisplayName)
+		if name == "" {
+			name = cr.Name
+		}
+		row := i / cols
+		col := i % cols
+		x := float64(col) * 4.5
+		y := float64(row) * -2.5
+
+		// Color by mass
+		fillColor := "haiphenBlue!15"
+		if cr.Mass > 2.0 {
+			fillColor = "haiphenRed!20"
+		} else if cr.Mass > 1.5 {
+			fillColor = "haiphenAmber!20"
+		}
+
+		nodeID := fmt.Sprintf("c%d", i)
+		b.WriteString(fmt.Sprintf("  \\node[coordbox,fill=%s] (%s) at (%.1fcm,%.1fcm) {%s\\\\{\\tiny m=%.2f, %d items}};\n",
+			fillColor, nodeID, x, y, EscapeLatex(truncStr(name, 18)), cr.Mass, len(cr.Items)))
+	}
+
+	// Coupling edges with shared object labels
+	if len(doc.Couplings) > 0 {
+		coordIdx := make(map[string]int)
+		for i, cr := range doc.Coordinates {
+			coordIdx[cr.Name] = i
+		}
+		rendered := make(map[string]bool)
+		for _, c := range doc.Couplings {
+			if len(c.Coordinates) < 2 || len(c.SharedObjects) == 0 {
+				continue
+			}
+			key := c.Coordinates[0] + "|" + c.Coordinates[1]
+			if rendered[key] {
+				continue
+			}
+			rendered[key] = true
+			fromIdx, fromOK := coordIdx[c.Coordinates[0]]
+			toIdx, toOK := coordIdx[c.Coordinates[1]]
+			if !fromOK || !toOK {
+				continue
+			}
+			label := strings.Join(c.SharedObjects, ", ")
+			if len(label) > 30 {
+				label = label[:27] + "..."
+			}
+			b.WriteString(fmt.Sprintf("  \\draw[<->,thick,haiphenPurple,dashed] (c%d) -- (c%d) node[midway,above,draw=none,font=\\tiny,text=haiphenGray] {%s};\n",
+				fromIdx, toIdx, EscapeLatex(label)))
+		}
+	}
+
+	// Cross-coordinate tool dependency edges
+	toolToCoord := make(map[string][]int)
+	for i, cr := range doc.Coordinates {
+		for _, t := range cr.Tools {
+			toolToCoord[t.Name] = append(toolToCoord[t.Name], i)
+		}
+	}
+	crossRendered := make(map[string]bool)
+	for tool, coords := range toolToCoord {
+		if len(coords) < 2 {
+			continue
+		}
+		for a := 0; a < len(coords); a++ {
+			for bb := a + 1; bb < len(coords); bb++ {
+				key := fmt.Sprintf("%d|%d", coords[a], coords[bb])
+				if crossRendered[key] {
+					continue
+				}
+				crossRendered[key] = true
+				b.WriteString(fmt.Sprintf("  \\draw[->,dotted,haiphenBlue] (c%d) -- (c%d) node[midway,below,draw=none,font=\\tiny,text=haiphenGray] {%s};\n",
+					coords[a], coords[bb], EscapeLatex(truncStr(tool, 20))))
+			}
+		}
+	}
+
+	b.WriteString("\\end{tikzpicture}\n")
+	b.WriteString("\\caption{System overview: coordinates (color = mass), dashed = couplings, dotted = shared tools.}\n")
+	b.WriteString("\\end{figure*}\n\n")
+	return b.String()
+}
+
+// renderCouplingsList generates a compact bullet list of couplings with shared objects.
+func renderCouplingsList(doc *planner.RequirementsDoc) string {
+	if doc == nil || len(doc.Couplings) == 0 {
+		return ""
+	}
+
+	// Build display name lookup
+	nameMap := make(map[string]string)
+	for _, cr := range doc.Coordinates {
+		n := humanizeWorkstream(cr.DisplayName)
+		if n == "" {
+			n = cr.Name
+		}
+		nameMap[cr.Name] = n
+	}
+
+	var b strings.Builder
+	b.WriteString("\\paragraph{Couplings}\n")
+	b.WriteString("\\begin{itemize}[nosep,leftmargin=*]\n")
+	rendered := make(map[string]bool)
+	count := 0
+	for _, c := range doc.Couplings {
+		if len(c.Coordinates) < 2 || len(c.SharedObjects) == 0 {
+			continue
+		}
+		key := c.Coordinates[0] + "|" + c.Coordinates[1]
+		if rendered[key] {
+			continue
+		}
+		rendered[key] = true
+		from := nameMap[c.Coordinates[0]]
+		if from == "" {
+			from = c.Coordinates[0]
+		}
+		to := nameMap[c.Coordinates[1]]
+		if to == "" {
+			to = c.Coordinates[1]
+		}
+		objs := strings.Join(c.SharedObjects, ", ")
+		b.WriteString(fmt.Sprintf("\\item \\textbf{%s} $\\leftrightarrow$ \\textbf{%s}: \\texttt{%s}\n",
+			EscapeLatex(from), EscapeLatex(to), EscapeLatex(objs)))
+		count++
+	}
+	b.WriteString("\\end{itemize}\n\n")
+	if count == 0 {
+		return ""
+	}
+	return b.String()
+}
+
+// renderTierDistributionTikZ generates a single-column pgfplots stacked bar chart
+// showing the tier distribution per coordinate (top 5 by item count).
+func renderTierDistributionTikZ(doc *planner.RequirementsDoc) string {
+	if doc == nil || len(doc.Coordinates) == 0 {
+		return ""
+	}
+
+	// Collect tier counts per coordinate
+	type coordTiers struct {
+		name   string
+		tiers  [4]int // T0..T3
+		total  int
+	}
+	var data []coordTiers
+	for _, cr := range doc.Coordinates {
+		ct := coordTiers{name: humanizeWorkstream(cr.DisplayName)}
+		if ct.name == "" {
+			ct.name = cr.Name
+		}
+		for _, item := range cr.Items {
+			tier := item.Tier
+			if tier < 0 {
+				tier = 0
+			}
+			if tier > 3 {
+				tier = 3
+			}
+			ct.tiers[tier]++
+			ct.total++
+		}
+		data = append(data, ct)
+	}
+
+	// Sort by total descending, take top 5
+	sort.Slice(data, func(i, j int) bool { return data[i].total > data[j].total })
+	totalCoords := len(data)
+	if len(data) > 5 {
+		data = data[:5]
+	}
+
+	var b strings.Builder
+	b.WriteString("\\begin{figure}[h]\n\\centering\n")
+	b.WriteString("\\begin{tikzpicture}\n")
+	b.WriteString("\\begin{axis}[\n")
+	b.WriteString("  ybar stacked,\n")
+	b.WriteString("  bar width=12pt,\n")
+	b.WriteString("  width=\\columnwidth,\n")
+	b.WriteString("  height=4cm,\n")
+	b.WriteString("  ylabel={Items},\n")
+	b.WriteString("  symbolic x coords={")
+	// Pre-compute truncated labels (trim trailing spaces to avoid pgfplots mismatch)
+	labels := make([]string, len(data))
+	for i, d := range data {
+		label := d.name
+		if len(label) > 10 {
+			label = label[:10]
+		}
+		labels[i] = strings.TrimSpace(label)
+	}
+
+	for i, label := range labels {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(EscapeLatex(label))
+	}
+	b.WriteString("},\n")
+	b.WriteString("  xtick=data,\n")
+	b.WriteString("  x tick label style={rotate=30,anchor=east,font=\\tiny},\n")
+	b.WriteString("  legend style={at={(0.5,-0.35)},anchor=north,legend columns=4,font=\\tiny},\n")
+	b.WriteString("  enlarge x limits=0.2,\n")
+	b.WriteString("]\n")
+
+	tierLabels := []string{"Primitives", "Components", "Services", "Products"}
+	tierColors := []string{"haiphenGray!60", "haiphenBlue!60", "haiphenPurple!60", "haiphenTeal!60"}
+	for tier := 0; tier < 4; tier++ {
+		b.WriteString(fmt.Sprintf("\\addplot[fill=%s] coordinates {", tierColors[tier]))
+		for i, d := range data {
+			b.WriteString(fmt.Sprintf("(%s,%d) ", EscapeLatex(labels[i]), d.tiers[tier]))
+		}
+		b.WriteString("};\n")
+	}
+
+	b.WriteString("\\legend{")
+	for i, tl := range tierLabels {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(tl)
+	}
+	b.WriteString("}\n")
+	b.WriteString("\\end{axis}\n")
+	b.WriteString("\\end{tikzpicture}\n")
+	caption := "Tier distribution across workstreams (T0=primitives $\\to$ T3=products)"
+	if totalCoords > 5 {
+		caption += fmt.Sprintf(". Showing top 5 of %d workstreams by item count", totalCoords)
+	}
+	b.WriteString(fmt.Sprintf("\\caption{%s.}\n", caption))
+	b.WriteString("\\end{figure}\n\n")
+	return b.String()
+}
+
+// renderTrajectoryProse generates a short paragraph summarizing solver dynamics.
+func renderTrajectoryProse(traj *planner.TrajectoryData) string {
+	if traj == nil {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("\\paragraph{Solver Dynamics}\n")
+
+	convStr := "converged"
+	if !traj.Converged {
+		convStr = "did not converge"
+	}
+	b.WriteString(fmt.Sprintf("The BVP solver %s in %d iterations with classical action $S = %.4f$. ",
+		convStr, traj.Iterations, traj.ClassicalAction))
+
+	// Find peak force phase + coordinate
+	peakForce := 0.0
+	peakCoord := ""
+	peakPhase := 0
+	for _, ph := range traj.Phases {
+		for name, f := range ph.Forces {
+			if f > peakForce {
+				peakForce = f
+				peakCoord = name
+				peakPhase = ph.Phase
+			}
+		}
+	}
+	if peakCoord != "" {
+		b.WriteString(fmt.Sprintf("Peak force %.1f occurred in phase %d (%s). ",
+			peakForce, peakPhase, EscapeLatex(humanizeWorkstream(peakCoord))))
+	}
+
+	// Count coordinates that reached completion (end value > 0.8)
+	completed := 0
+	for _, tc := range traj.Coordinates {
+		if len(tc.Values) > 0 && tc.Values[len(tc.Values)-1] > 0.8 {
+			completed++
+		}
+	}
+	if len(traj.Coordinates) > 0 {
+		b.WriteString(fmt.Sprintf("%d of %d coordinates reached $>$80\\%% completion.\n\n",
+			completed, len(traj.Coordinates)))
+	}
+	return b.String()
+}
+
+// filterMermaidTiers strips out Mermaid subgraph blocks for tiers below minTier
+// and removes edges referencing nodes defined in those tiers. This reduces density
+// for large DAGs by showing only higher-tier features (Services, Products).
+func filterMermaidTiers(mermaid string, minTier int) string {
+	lines := strings.Split(mermaid, "\n")
+
+	// First pass: identify which node IDs belong to excluded tiers
+	excludedNodes := make(map[string]bool)
+	nodeRe := regexp.MustCompile(`^\s+([A-Za-z0-9_]+)\s*[\[\({"]`)
+	subgraphTierRe := regexp.MustCompile(`^\s*subgraph\s+\S+\s+\["(Primitives|Components|Services|Products)`)
+
+	tierLevel := map[string]int{
+		"Primitives": 0, "Components": 1, "Services": 2, "Products": 3,
+	}
+
+	inExcluded := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if m := subgraphTierRe.FindStringSubmatch(line); m != nil {
+			tier := tierLevel[m[1]]
+			inExcluded = tier < minTier
+			continue
+		}
+		if trimmed == "end" {
+			inExcluded = false
+			continue
+		}
+		if inExcluded {
+			if m := nodeRe.FindStringSubmatch(line); m != nil {
+				excludedNodes[m[1]] = true
+			}
+		}
+	}
+
+	if len(excludedNodes) == 0 {
+		return mermaid // nothing to filter
+	}
+
+	// Second pass: emit lines, skipping excluded subgraphs and edges to excluded nodes
+	edgeNodeRe := regexp.MustCompile(`^\s+([A-Za-z0-9_]+)\s+[-=<]+.*[-=>]+\s*(?:\|[^|]*\|\s*)?([A-Za-z0-9_]+)`)
+	var b strings.Builder
+	inExcluded = false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if m := subgraphTierRe.FindStringSubmatch(line); m != nil {
+			tier := tierLevel[m[1]]
+			inExcluded = tier < minTier
+			if inExcluded {
+				continue
+			}
+		}
+		if trimmed == "end" && inExcluded {
+			inExcluded = false
+			continue
+		}
+		if inExcluded {
+			continue
+		}
+		// Skip edges involving excluded nodes
+		if m := edgeNodeRe.FindStringSubmatch(line); m != nil {
+			if excludedNodes[m[1]] || excludedNodes[m[2]] {
+				continue
+			}
+		}
+		// Skip style lines for excluded nodes
+		if strings.Contains(trimmed, "style ") {
+			parts := strings.Fields(trimmed)
+			if len(parts) >= 2 && excludedNodes[parts[1]] {
+				continue
+			}
+		}
+		b.WriteString(line + "\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+

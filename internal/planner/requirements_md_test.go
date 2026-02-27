@@ -434,3 +434,72 @@ func TestRequirementsMarkdown_AcceptanceCriteria(t *testing.T) {
 		t.Error("acceptance criteria not rendered in standalone coordinate markdown")
 	}
 }
+
+func TestWriteRequirementItems_Tier3Fields(t *testing.T) {
+	doc := &RequirementsDoc{
+		Schema: DefaultAggregationSchema(),
+		Metadata: RequirementsMetadata{
+			Name:        "tier3-test",
+			GeneratedAt: "2026-02-26T00:00:00Z",
+		},
+		Coordinates: []CoordinateRequirement{
+			{
+				Name:        "detect",
+				DisplayName: "detect",
+				Mass:        2.0,
+				Damping:     1.5,
+				Items: []RequirementItem{
+					{
+						ID:        "detect-0",
+						Title:     "Anomaly Detection Pipeline",
+						AssetType: string(AssetUseCase),
+						Tier:      3,
+						Score:     0.85,
+						Solution:  "Deploy ML-based anomaly detector with streaming ingest",
+						MVPPath:   []string{"setup-db", "POST /v1/ingest", "Feature Extraction"},
+						MVPComposition: map[string]int{
+							"cli/deploy":  1,
+							"api/webhook": 1,
+							"feature":     1,
+						},
+						IntegrationObjects: []string{"event_stream", "model_config"},
+						EffortSignal:       &EffortSignal{Mass: 2.00, Force: 7.3},
+						AcceptanceCriteria: "Must detect anomalies within 500ms latency",
+					},
+				},
+			},
+		},
+		Provenance: ProvenanceSummary{CoordinateCount: 1, RequirementCount: 1},
+	}
+
+	md := FormatRequirementsMarkdown(doc)
+
+	if !strings.Contains(md, "**Solution**: Deploy ML-based anomaly detector") {
+		t.Error("missing Solution in markdown")
+	}
+	if !strings.Contains(md, "MVP scope:") {
+		t.Error("missing MVP scope in markdown")
+	}
+	// Sorted: "1 api/webhook, 1 cli/deploy, 1 feature"
+	if !strings.Contains(md, "1 api/webhook") {
+		t.Error("missing api/webhook in MVP scope")
+	}
+	if !strings.Contains(md, "Integration contracts: `event_stream`, `model_config`") {
+		t.Error("missing integration contracts in markdown")
+	}
+	if !strings.Contains(md, "Effort: mass=2.00, peak force=7.3") {
+		t.Error("missing effort signal in markdown")
+	}
+	if !strings.Contains(md, "**Acceptance**: Must detect anomalies") {
+		t.Error("missing acceptance criteria in markdown")
+	}
+
+	// Also verify standalone coordinate rendering
+	coordMD := FormatCoordinateMarkdown(doc, 0)
+	if !strings.Contains(coordMD, "**Solution**: Deploy ML-based") {
+		t.Error("missing Solution in standalone coordinate markdown")
+	}
+	if !strings.Contains(coordMD, "Effort: mass=2.00") {
+		t.Error("missing effort in standalone coordinate markdown")
+	}
+}

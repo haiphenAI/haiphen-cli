@@ -188,3 +188,67 @@ func TestFallbackExtraction(t *testing.T) {
 		t.Errorf("expected monitor or detect in actions, got %v", actions)
 	}
 }
+
+func TestNormalizeObjects_StripArticles(t *testing.T) {
+	ts := &TripleSet{
+		Triples: []Triple{
+			{Input: "the_risk_model", Action: "evaluate", Output: "a_report"},
+		},
+	}
+	normalizeObjects(ts)
+	if ts.Triples[0].Input != "risk_model" {
+		t.Errorf("Input = %q, want %q", ts.Triples[0].Input, "risk_model")
+	}
+	if ts.Triples[0].Output != "report" {
+		t.Errorf("Output = %q, want %q", ts.Triples[0].Output, "report")
+	}
+}
+
+func TestNormalizeObjects_TruncateLong(t *testing.T) {
+	ts := &TripleSet{
+		Triples: []Triple{
+			{Input: "pre_deployment_security_gate_validation_check", Action: "run"},
+		},
+	}
+	normalizeObjects(ts)
+	// 6 words → last 3 = "gate_validation_check"
+	if ts.Triples[0].Input != "gate_validation_check" {
+		t.Errorf("Input = %q, want %q", ts.Triples[0].Input, "gate_validation_check")
+	}
+}
+
+func TestNormalizeObjects_PreservesShort(t *testing.T) {
+	ts := &TripleSet{
+		Triples: []Triple{
+			{Input: "api_key", Action: "fetch", Output: "token"},
+		},
+	}
+	normalizeObjects(ts)
+	if ts.Triples[0].Input != "api_key" {
+		t.Errorf("Input = %q, want %q", ts.Triples[0].Input, "api_key")
+	}
+	if ts.Triples[0].Output != "token" {
+		t.Errorf("Output = %q, want %q", ts.Triples[0].Output, "token")
+	}
+}
+
+func TestNormalizeObjects_RecomputesDimensions(t *testing.T) {
+	ts := &TripleSet{
+		Triples: []Triple{
+			{Input: "the_old_name", Action: "process", Output: "the_old_name", Service: "svc"},
+		},
+	}
+	ts.computeDimensions()
+	oldObjs := len(ts.Objects)
+	normalizeObjects(ts)
+
+	// After normalization, "the_old_name" → "old_name" (both input and output)
+	if ts.Triples[0].Input != "old_name" {
+		t.Errorf("Input = %q, want %q", ts.Triples[0].Input, "old_name")
+	}
+	// Objects slice should be refreshed
+	if len(ts.Objects) == 0 {
+		t.Error("Objects should not be empty after normalization")
+	}
+	t.Logf("objects before=%d, after=%d: %v", oldObjs, len(ts.Objects), ts.Objects)
+}

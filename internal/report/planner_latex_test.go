@@ -298,29 +298,72 @@ func TestRenderTrajectoryProse(t *testing.T) {
 	}
 }
 
-func TestRenderCoordinateDetailTikZ(t *testing.T) {
+func TestFilterMermaidTiers(t *testing.T) {
 	mermaid := `flowchart TD
-    A["Node A"]
-    B["Node B"]
-    A --> B`
+    subgraph c0_t0 ["Primitives (CLI, Deploy)"]
+        c0_feat_3["haiphen login"]
+        c0_feat_7["haiphen broker init"]
+    end
+    subgraph c0_t1 ["Components (API, Webhooks)"]
+        c0_feat_11["entry.signal"]
+    end
+    subgraph c0_t2 ["Services (Features, Steps)"]
+        c0_feat_4["Encrypted credentials"]
+        c0_feat_5["KPI sync"]
+    end
+    subgraph c0_t3 ["Products (Use Cases)"]
+        c0_feat_0("RIA Technology Stack")
+    end
+    c0_feat_4 --> c0_feat_11
+    c0_feat_5 --> c0_feat_3
+    c0_feat_0 --> c0_feat_4
+    style c0_feat_3 fill:#95a5a6,color:#fff
+    style c0_feat_0 fill:#2ecc71,color:#fff,stroke:#27ae60`
 
-	out := renderCoordinateDetailTikZ("detect_evaluate", mermaid, 0)
+	filtered := filterMermaidTiers(mermaid, 2)
 
-	checks := []string{
-		"Detect Evaluate",
-		"\\scalebox{0.6}",
-		"tikzpicture",
-		"Feature graph",
+	// Should keep tier 2 and 3
+	if !strings.Contains(filtered, "Services") {
+		t.Error("should keep Services subgraph")
 	}
-	for _, want := range checks {
-		if !strings.Contains(out, want) {
-			t.Errorf("output missing %q", want)
-		}
+	if !strings.Contains(filtered, "Products") {
+		t.Error("should keep Products subgraph")
+	}
+	if !strings.Contains(filtered, "c0_feat_4") {
+		t.Error("should keep tier 2 node c0_feat_4")
+	}
+	if !strings.Contains(filtered, "c0_feat_0") {
+		t.Error("should keep tier 3 node c0_feat_0")
 	}
 
-	// Empty mermaid produces empty
-	if out := renderCoordinateDetailTikZ("test", "", 0); out != "" {
-		t.Error("empty mermaid should produce empty string")
+	// Should strip tier 0 and 1
+	if strings.Contains(filtered, "Primitives") {
+		t.Error("should strip Primitives subgraph")
+	}
+	if strings.Contains(filtered, "Components") {
+		t.Error("should strip Components subgraph")
+	}
+	if strings.Contains(filtered, "c0_feat_3") {
+		t.Error("should strip tier 0 node c0_feat_3")
+	}
+	if strings.Contains(filtered, "c0_feat_11") {
+		t.Error("should strip tier 1 node c0_feat_11")
+	}
+
+	// Edge c0_feat_4 --> c0_feat_11 should be stripped (c0_feat_11 excluded)
+	if strings.Contains(filtered, "c0_feat_11") {
+		t.Error("edge to excluded node should be stripped")
+	}
+
+	// Edge c0_feat_0 --> c0_feat_4 should be kept (both tier 2+)
+	if !strings.Contains(filtered, "c0_feat_0 --> c0_feat_4") {
+		t.Error("edge between kept nodes should be preserved")
+	}
+
+	// No filtering needed — minTier=0 keeps everything
+	all := filterMermaidTiers(mermaid, 0)
+	if !strings.Contains(all, "Primitives") {
+		t.Error("minTier=0 should keep everything")
 	}
 }
 
@@ -389,8 +432,16 @@ func TestRenderPlanReport_NewSections(t *testing.T) {
 		Phases:          []planner.TrajPhase{{Phase: 1, Forces: map[string]float64{"detect": 3.0}}},
 		Coordinates:     []planner.TrajCoord{{Name: "detect", Values: []float64{0.0, 0.9}}},
 	}
+	// Mermaid with tier 2+ content so it survives filtering
 	mermaidMap := map[string]string{
-		"detect_evaluate": "flowchart TD\n    X[\"X\"]\n    Y[\"Y\"]\n    X --> Y",
+		"detect_evaluate": "flowchart TD\n" +
+			"    subgraph c0_t2 [\"Services (Features, Steps)\"]\n" +
+			"        c0_X[\"Feature X\"]\n" +
+			"    end\n" +
+			"    subgraph c0_t3 [\"Products (Use Cases)\"]\n" +
+			"        c0_Y(\"Product Y\")\n" +
+			"    end\n" +
+			"    c0_Y --> c0_X",
 	}
 	rctx := &PlanReportContext{
 		EntityName:      "TestCorp",
@@ -400,13 +451,15 @@ func TestRenderPlanReport_NewSections(t *testing.T) {
 	out := RenderPlanReport("TestCorp", doc, traj, rctx)
 
 	checks := []string{
-		"figure*",                 // system overview
-		"Couplings",               // couplings list
-		"Pipeline Architecture",   // tier section
-		"ybar stacked",            // tier chart
-		"Solver Dynamics",         // trajectory prose
-		"Key Workstream Details",  // coordinate DAGs
-		"scalebox",                // DAG scaling
+		"figure*",               // system overview
+		"Couplings",             // couplings list
+		"Pipeline Architecture", // tier section
+		"ybar stacked",          // tier chart
+		"Solver Dynamics",       // trajectory prose
+		"Key Workstream",        // coordinate DAG section
+		"resizebox",             // full-width DAG scaling
+		"twocolumn",             // full-width layout wrapper
+		"captionof",             // figure caption outside float
 	}
 	for _, want := range checks {
 		if !strings.Contains(out, want) {

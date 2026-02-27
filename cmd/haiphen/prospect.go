@@ -18,6 +18,7 @@ import (
 	"github.com/haiphen/haiphen-cli/internal/store"
 	"github.com/haiphen/haiphen-cli/internal/tui"
 	"github.com/haiphen/haiphen-cli/internal/util"
+	"github.com/haiphen/haiphen-cli/internal/web"
 )
 
 func cmdProspect(cfg *config.Config, st store.Store) *cobra.Command {
@@ -1671,10 +1672,10 @@ Upgrade: https://haiphen.io/#pricing`,
 				}
 
 				// Load plan artifacts from plan-dir
-				doc, traj, pctx := loadPlanArtifacts(planDir)
+				doc, traj, pctx, archMap := loadPlanArtifacts(planDir)
 
 				// Build report context from prospect_context + args
-				rctx := &report.PlanReportContext{EntityName: entityName}
+				rctx := &report.PlanReportContext{EntityName: entityName, MermaidDiagrams: archMap}
 				if pctx != nil {
 					rctx.Services = pctx.ServiceScores
 					rctx.Findings = pctx.Findings
@@ -1685,6 +1686,9 @@ Upgrade: https://haiphen.io/#pricing`,
 						} else if strings.HasPrefix(r, "[Solution] ") {
 							rctx.Solution = strings.TrimPrefix(r, "[Solution] ")
 						}
+					}
+					if pctx.CrawledText != "" {
+						rctx.EntityContext = pctx.CrawledText
 					}
 				}
 
@@ -1832,42 +1836,25 @@ Upgrade: https://haiphen.io/#pricing`,
 
 // loadLocalPlannerSections loads plan artifacts from a local directory and renders LaTeX.
 func loadLocalPlannerSections(dir string) string {
-	reqData, err := os.ReadFile(filepath.Join(dir, "requirements.json"))
-	if err != nil {
-		fmt.Printf("  Warning: no requirements.json in %s: %v\n", dir, err)
+	doc, traj, _, _ := loadPlanArtifacts(dir)
+	if doc == nil {
 		return ""
 	}
-	var doc planner.RequirementsDoc
-	if err := json.Unmarshal(reqData, &doc); err != nil {
-		fmt.Printf("  Warning: invalid requirements.json: %v\n", err)
-		return ""
-	}
-
-	// Load trajectory sidecar if available
-	var traj *planner.TrajectoryData
-	if trajData, err := os.ReadFile(filepath.Join(dir, "trajectory.json")); err == nil {
-		var td planner.TrajectoryData
-		if json.Unmarshal(trajData, &td) == nil {
-			traj = &td
-		}
-	}
-
-	fmt.Printf("  Loaded local plan: %d coordinates, %d requirements\n",
-		len(doc.Coordinates), doc.Provenance.RequirementCount)
-	return report.RequirementsToLaTeX(&doc, traj)
+	return report.RequirementsToLaTeX(doc, traj)
 }
 
-// loadPlanArtifacts loads RequirementsDoc, TrajectoryData, and ProspectContext from a local plan directory.
-func loadPlanArtifacts(dir string) (*planner.RequirementsDoc, *planner.TrajectoryData, *planner.ProspectContext) {
+// loadPlanArtifacts loads RequirementsDoc, TrajectoryData, ProspectContext,
+// and architecture Mermaid diagrams from a local plan directory.
+func loadPlanArtifacts(dir string) (*planner.RequirementsDoc, *planner.TrajectoryData, *planner.ProspectContext, map[string]string) {
 	reqData, err := os.ReadFile(filepath.Join(dir, "requirements.json"))
 	if err != nil {
 		fmt.Printf("  Warning: no requirements.json in %s: %v\n", dir, err)
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	var doc planner.RequirementsDoc
 	if err := json.Unmarshal(reqData, &doc); err != nil {
 		fmt.Printf("  Warning: invalid requirements.json: %v\n", dir, err)
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	var traj *planner.TrajectoryData
@@ -1886,9 +1873,16 @@ func loadPlanArtifacts(dir string) (*planner.RequirementsDoc, *planner.Trajector
 		}
 	}
 
+	// Load architecture.md Mermaid diagrams (graceful: empty map if missing)
+	archMap := make(map[string]string)
+	if archData, err := os.ReadFile(filepath.Join(dir, "architecture.md")); err == nil {
+		archMap = report.ParseMermaidBlocks(string(archData))
+		fmt.Printf("  Loaded architecture.md: %d Mermaid diagrams\n", len(archMap))
+	}
+
 	fmt.Printf("  Loaded plan: %d coordinates, %d requirements\n",
 		len(doc.Coordinates), doc.Provenance.RequirementCount)
-	return &doc, traj, pctx
+	return &doc, traj, pctx, archMap
 }
 
 // fetchPlannerSections loads investigation plans for a target and renders them as LaTeX.
@@ -2108,6 +2102,7 @@ func cmdProspectPlan(cfg *config.Config, st store.Store) *cobra.Command {
 		problem  string
 		solution string
 		entity   string
+		crawlURL string
 	)
 
 	cmd := &cobra.Command{
@@ -2156,6 +2151,21 @@ an investigation ID. Ideal for live client meetings with no API dependency.`,
 					return fmt.Errorf("problem description is required")
 				}
 
+				// Crawl URL for entity context enrichment
+				var crawledBody string
+				if crawlURL != "" {
+					fmt.Printf("Crawling %s...\n", crawlURL)
+					crawlTitle, crawlBody, crawlErr := web.FetchAndExtractText(crawlURL)
+					if crawlErr != nil {
+						fmt.Printf("  Warning: crawl failed: %v\n", crawlErr)
+					} else {
+						fmt.Printf("  Extracted %d chars from %q\n", len(crawlBody), crawlTitle)
+						crawledBody = crawlBody
+						// Prepend to problem for richer TF-IDF matching
+						problem = crawlBody + "\n\n" + problem
+					}
+				}
+
 				// Load mission.js
 				missionPath := mission
 				if missionPath == "" {
@@ -2171,6 +2181,9 @@ an investigation ID. Ideal for live client meetings with no API dependency.`,
 
 				// Synthesize ProspectContext from text
 				ctx = planner.ProspectContextFromText(entity, problem, solution, services, lens)
+				if crawledBody != "" {
+					ctx.CrawledText = crawledBody
+				}
 
 				fmt.Printf("Matched %d services from text\n", len(ctx.ServiceScores))
 				for svc, score := range ctx.ServiceScores {
@@ -2301,6 +2314,7 @@ an investigation ID. Ideal for live client meetings with no API dependency.`,
 	cmd.Flags().StringVar(&problem, "problem", "", "Problem description (used with --live)")
 	cmd.Flags().StringVar(&solution, "solution", "", "Solution description (used with --live)")
 	cmd.Flags().StringVar(&entity, "entity", "", "Entity/company name for report context (used with --live)")
+	cmd.Flags().StringVar(&crawlURL, "crawl", "", "URL to crawl for entity context enrichment (used with --live)")
 	return cmd
 }
 

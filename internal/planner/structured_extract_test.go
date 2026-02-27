@@ -380,3 +380,67 @@ func TestStructured_LensSelection(t *testing.T) {
 		t.Error("finance lens should produce finance-cmd triple")
 	}
 }
+
+func TestFilterDifferentiatedStructured_BlocksGeneric(t *testing.T) {
+	ts := &TripleSet{
+		Triples: []Triple{
+			{Service: "svc", Action: "deploy", Output: "app", Confidence: 0.9},
+			{Service: "svc", Action: "emit", Output: "event", Confidence: 0.9},
+			{Service: "svc", Action: "run", Output: "cmd", Confidence: 0.9},
+			{Service: "svc", Action: "call", Output: "api", Confidence: 0.9},
+			{Service: "svc", Action: "implement", Output: "feat", Confidence: 0.9},
+		},
+	}
+	ts.computeDimensions()
+
+	result := FilterDifferentiatedStructured(ts)
+	if result != nil {
+		t.Errorf("expected nil (all generic verbs blocked), got %d triples", len(result.Triples))
+	}
+}
+
+func TestFilterDifferentiatedStructured_PassesDifferentiated(t *testing.T) {
+	ts := &TripleSet{
+		Triples: []Triple{
+			{Service: "svc", Action: "scan", Output: "pkg", Confidence: 0.95},
+			{Service: "svc", Action: "validate", Output: "input", Confidence: 0.90},
+			{Service: "svc", Action: "deploy", Output: "app", Confidence: 0.95}, // blocked
+		},
+	}
+	ts.computeDimensions()
+
+	result := FilterDifferentiatedStructured(ts)
+	if result == nil {
+		t.Fatal("expected non-nil result")
+	}
+	if len(result.Triples) != 2 {
+		t.Errorf("expected 2 differentiated triples, got %d", len(result.Triples))
+	}
+	for _, tr := range result.Triples {
+		if tr.Action == "deploy" {
+			t.Error("deploy should have been filtered out")
+		}
+	}
+}
+
+func TestFilterDifferentiatedStructured_NilInput(t *testing.T) {
+	result := FilterDifferentiatedStructured(nil)
+	if result != nil {
+		t.Error("expected nil for nil input")
+	}
+}
+
+func TestFilterDifferentiatedStructured_AllGeneric(t *testing.T) {
+	ts := &TripleSet{
+		Triples: []Triple{
+			{Service: "svc", Action: "deploy", Output: "x", Confidence: 0.9},
+			{Service: "svc", Action: "emit", Output: "y", Confidence: 0.9},
+		},
+	}
+	ts.computeDimensions()
+
+	result := FilterDifferentiatedStructured(ts)
+	if result != nil {
+		t.Errorf("expected nil (all generic), got %d triples", len(result.Triples))
+	}
+}

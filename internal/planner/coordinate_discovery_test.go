@@ -344,3 +344,155 @@ func TestDiscoverCoordinates_WithSyntheticTucker(t *testing.T) {
 		}
 	}
 }
+
+// TestSignedProjectionOrthogonality verifies that signed projection preserves
+// the sign structure of Tucker factor matrices, producing different weight
+// patterns than abs projection. With signed projection, anti-correlated
+// services (negative loadings) produce negative weights, enabling
+// distinction between co-occurring and competing services.
+func TestSignedProjectionOrthogonality(t *testing.T) {
+	// U_s with both positive and negative entries (realistic Tucker decomposition)
+	U := [][]float64{
+		{0.7, -0.3},  // service 0: strong mode 0, anti-correlated mode 1
+		{0.3, 0.7},   // service 1: weak mode 0, strong mode 1
+		{-0.5, 0.5},  // service 2: anti-correlated mode 0, co-occurring mode 1
+	}
+
+	// Marginalised mode weights (all positive from G marginalization)
+	w := []float64{2.0, 1.0}
+
+	signed := projectToRawWeights(w, U)
+	abs := projectToRawWeightsAbs(w, U)
+
+	// Signed projection preserves negative entries: service 2 should have
+	// negative weight (because U[2][0] = -0.5 dominates with w[0] = 2.0)
+	if signed[2] >= 0 {
+		t.Errorf("signed[2] = %.4f, expected negative (anti-correlated service)", signed[2])
+	}
+
+	// Abs projection makes everything non-negative
+	for i, v := range abs {
+		if v < 0 {
+			t.Errorf("abs[%d] = %.4f, expected >= 0", i, v)
+		}
+	}
+
+	// The two projections should differ for entries with negative U loadings
+	if math.Abs(signed[2]-abs[2]) < 0.01 {
+		t.Errorf("signed and abs should differ for service 2: signed=%.4f, abs=%.4f",
+			signed[2], abs[2])
+	}
+
+	t.Logf("signed=%v, abs=%v", signed, abs)
+}
+
+// TestSignedCoordName_OppositeSigns verifies that opposite-sign loadings produce "vs" naming.
+func TestSignedCoordName_OppositeSigns(t *testing.T) {
+	loadings := []float64{0.8, -0.5, 0.1}
+	names := []string{"detect", "evaluate", "report"}
+	result := signedCoordName(loadings, names)
+	if result != "detect_vs_evaluate" {
+		t.Errorf("got %q, want %q", result, "detect_vs_evaluate")
+	}
+}
+
+// TestSignedCoordName_SameSigns verifies that same-sign loadings produce co-occurrence naming.
+func TestSignedCoordName_SameSigns(t *testing.T) {
+	loadings := []float64{0.8, 0.5, 0.1}
+	names := []string{"detect", "evaluate", "report"}
+	result := signedCoordName(loadings, names)
+	if result != "detect_evaluate" {
+		t.Errorf("got %q, want %q", result, "detect_evaluate")
+	}
+}
+
+// TestNoCoordinateNameDuplicates verifies that DiscoverCoordinates produces unique names.
+func TestNoCoordinateNameDuplicates(t *testing.T) {
+	tucker := &TuckerResult{
+		RankS: 2, RankA: 3, RankO: 2,
+		US: [][]float64{{0.6, 0.4, 0.1}, {0.4, 0.6, 0.2}},
+		UA: [][]float64{{0.7, 0.3, 0.1}, {0.3, 0.7, 0.2}, {0.1, 0.2, 0.9}},
+		UO: [][]float64{{0.5, 0.5}, {0.5, -0.5}},
+		G: [][][]float64{
+			{{1.0, 0.5}, {0.3, 0.1}, {0.1, 0.2}},
+			{{0.5, 1.0}, {0.1, 0.3}, {0.2, 0.1}},
+		},
+		ExplainedVariance: 0.85,
+		SingularValues: map[string][]float64{
+			"s": {3.0, 1.5},
+			"a": {4.0, 2.0, 1.0},
+			"o": {2.5, 1.0},
+		},
+	}
+
+	triples := &TripleSet{
+		Services: []string{"svc_a", "svc_b"},
+		Actions:  []string{"detect", "evaluate", "report"},
+		Objects:  []string{"entity", "alert"},
+	}
+
+	config := DefaultPlanConfig()
+	coords := DiscoverCoordinates(tucker, triples, config)
+
+	seen := make(map[string]bool)
+	for _, dc := range coords {
+		if seen[dc.Name] {
+			t.Errorf("duplicate coordinate name: %s", dc.Name)
+		}
+		seen[dc.Name] = true
+	}
+	t.Logf("coordinate names: %v", func() []string {
+		var names []string
+		for _, dc := range coords {
+			names = append(names, dc.Name)
+		}
+		return names
+	}())
+}
+
+// TestBuildDiscoveredCouplings_SharedObjects verifies SharedObjects are populated
+// when two coordinates share object modes in the core tensor.
+func TestBuildDiscoveredCouplings_SharedObjects(t *testing.T) {
+	tucker := &TuckerResult{
+		RankS: 2, RankA: 2, RankO: 2,
+		US: [][]float64{{0.8, 0.2}, {0.2, 0.8}},
+		UA: [][]float64{{0.9, 0.1}, {0.1, 0.9}},
+		UO: [][]float64{{0.7, 0.3}, {0.3, 0.7}},
+		G: [][][]float64{
+			{{2.0, 1.0}, {1.0, 2.0}},
+			{{1.5, 0.8}, {0.8, 1.5}},
+		},
+		ExplainedVariance: 0.9,
+	}
+
+	discovered := []DiscoveredCoordinate{
+		{CoordinateSpec: CoordinateSpec{Name: "ingest"}, LatentIndex: 0},
+		{CoordinateSpec: CoordinateSpec{Name: "deliver"}, LatentIndex: 1},
+	}
+
+	objectNames := []string{"risk_report", "market_data"}
+	couplings := buildDiscoveredCouplings(discovered, tucker, objectNames)
+
+	if len(couplings) == 0 {
+		t.Fatal("expected at least one coupling")
+	}
+
+	hasShared := false
+	for _, c := range couplings {
+		if len(c.SharedObjects) > 0 {
+			hasShared = true
+			t.Logf("coupling %v: SharedObjects=%v", c.Coordinates, c.SharedObjects)
+			// Verify objects use actual names, not obj_N indices
+			for _, obj := range c.SharedObjects {
+				if obj == "risk_report" || obj == "market_data" {
+					continue // good — uses actual name
+				}
+				t.Errorf("SharedObject %q should be a named object, not an index", obj)
+			}
+		}
+	}
+
+	if !hasShared {
+		t.Error("expected SharedObjects to be populated on at least one coupling")
+	}
+}
