@@ -503,3 +503,361 @@ func TestWriteRequirementItems_Tier3Fields(t *testing.T) {
 		t.Error("missing effort in standalone coordinate markdown")
 	}
 }
+
+// ---- Stage 1: Verification Criteria Tests ----
+
+func TestDeriveVerificationCriteria_CLICommand(t *testing.T) {
+	item := &RequirementItem{
+		AssetType:  string(AssetCLICommand),
+		Title:      "haiphen data pull",
+		Invocation: "haiphen data pull --source=yahoo",
+		Inputs:     []ToolParam{{Name: "source", Type: "string", Required: true}},
+		Outputs:    []ToolParam{{Name: "data_feed", Type: "object"}},
+	}
+	ts := &ToolSpec{Invocation: "haiphen data pull --source=yahoo"}
+	result := deriveVerificationCriteria(item, ts, nil)
+
+	if result == "" {
+		t.Fatal("expected non-empty verification criteria for CLI command")
+	}
+	if !strings.Contains(result, "Given") {
+		t.Error("missing Given in verification criteria")
+	}
+	if !strings.Contains(result, "haiphen data pull --source=yahoo") {
+		t.Error("missing invocation in verification criteria")
+	}
+	if !strings.Contains(result, "data_feed") {
+		t.Error("missing output name in verification criteria")
+	}
+}
+
+func TestDeriveVerificationCriteria_UseCase(t *testing.T) {
+	item := &RequirementItem{
+		AssetType:          string(AssetUseCase),
+		Title:              "Market Data Validation",
+		AcceptanceCriteria: "Real-time data feeds are validated",
+		Solution:           "ML-based anomaly detector",
+		IntegrationObjects: []string{"event_stream", "model_config"},
+	}
+	result := deriveVerificationCriteria(item, nil, nil)
+
+	if result == "" {
+		t.Fatal("expected non-empty verification criteria for use case with integration objects")
+	}
+	if !strings.Contains(result, "event_stream") {
+		t.Error("missing integration object in verification criteria")
+	}
+	if !strings.Contains(result, "model_config") {
+		t.Error("missing second integration object in verification criteria")
+	}
+	if !strings.Contains(result, "ML-based anomaly detector") {
+		t.Error("missing solution in verification criteria")
+	}
+}
+
+func TestDeriveVerificationCriteria_Empty(t *testing.T) {
+	// Item with no data should return empty
+	item := &RequirementItem{
+		AssetType: string(AssetUseCase),
+		Title:     "Bare item",
+	}
+	result := deriveVerificationCriteria(item, nil, nil)
+	if result != "" {
+		t.Errorf("expected empty verification criteria for bare item, got %q", result)
+	}
+
+	// Feature with no inputs or acceptance criteria
+	item2 := &RequirementItem{
+		AssetType: string(AssetFeature),
+		Title:     "Generic feature",
+	}
+	result2 := deriveVerificationCriteria(item2, nil, nil)
+	if result2 != "" {
+		t.Errorf("expected empty verification criteria for bare feature, got %q", result2)
+	}
+}
+
+func TestRequirementsMarkdown_VerificationCriteria(t *testing.T) {
+	doc := &RequirementsDoc{
+		Schema: DefaultAggregationSchema(),
+		Metadata: RequirementsMetadata{
+			Name:        "verify-test",
+			GeneratedAt: "2026-02-27T00:00:00Z",
+		},
+		Coordinates: []CoordinateRequirement{
+			{
+				Name: "acquire",
+				Mass: 1.0,
+				Items: []RequirementItem{
+					{
+						ID:                   "acquire-0",
+						Title:                "haiphen data pull",
+						AssetType:            string(AssetCLICommand),
+						Tier:                 0,
+						Score:                0.8,
+						VerificationCriteria: "Given source, when `haiphen data pull` executed, then data_feed produced, exit 0",
+					},
+				},
+			},
+		},
+		Provenance: ProvenanceSummary{CoordinateCount: 1, RequirementCount: 1},
+	}
+
+	md := FormatRequirementsMarkdown(doc)
+	if !strings.Contains(md, "**Verify**: Given source") {
+		t.Error("verification criteria not rendered in markdown")
+	}
+}
+
+func TestRequirementsMarkdown_NoVerification(t *testing.T) {
+	doc := &RequirementsDoc{
+		Schema: DefaultAggregationSchema(),
+		Metadata: RequirementsMetadata{
+			Name:        "no-verify-test",
+			GeneratedAt: "2026-02-27T00:00:00Z",
+		},
+		Coordinates: []CoordinateRequirement{
+			{
+				Name: "detect",
+				Mass: 1.0,
+				Items: []RequirementItem{
+					{
+						ID:        "detect-0",
+						Title:     "Generic item",
+						AssetType: string(AssetFeature),
+						Tier:      2,
+						Score:     0.5,
+						// No VerificationCriteria set
+					},
+				},
+			},
+		},
+		Provenance: ProvenanceSummary{CoordinateCount: 1, RequirementCount: 1},
+	}
+
+	md := FormatRequirementsMarkdown(doc)
+	if strings.Contains(md, "**Verify**:") {
+		t.Error("should not render **Verify**: line when no verification criteria")
+	}
+}
+
+// ---- Stage 2: Delegation Brief Tests ----
+
+func TestFormatDelegationBrief_Structure(t *testing.T) {
+	doc := buildTestDoc()
+	doc.Couplings = []CouplingSpec{
+		{
+			Type:          "synergy",
+			Coordinates:   []string{"deliver", "acquire"},
+			Strength:      7.5,
+			SharedObjects: []string{"data_feed", "config"},
+		},
+	}
+
+	result := FormatDelegationBrief(doc, 0, doc.Couplings)
+
+	if !strings.Contains(result, "# Delegation Brief: deliver") {
+		t.Error("missing delegation brief header")
+	}
+	if !strings.Contains(result, "## Context") {
+		t.Error("missing Context section")
+	}
+	if !strings.Contains(result, "## Scope") {
+		t.Error("missing Scope section")
+	}
+	if !strings.Contains(result, "## Interface Contracts") {
+		t.Error("missing Interface Contracts section")
+	}
+	if !strings.Contains(result, "## Done Criteria") {
+		t.Error("missing Done Criteria section")
+	}
+}
+
+func TestFormatDelegationBrief_SharedObjects(t *testing.T) {
+	doc := buildTestDoc()
+	couplings := []CouplingSpec{
+		{
+			Coordinates:   []string{"deliver", "acquire"},
+			Strength:      5.0,
+			SharedObjects: []string{"event_stream", "model_config"},
+		},
+	}
+
+	result := FormatDelegationBrief(doc, 0, couplings)
+
+	if !strings.Contains(result, "event_stream") {
+		t.Error("missing shared object 'event_stream' in contracts")
+	}
+	if !strings.Contains(result, "model_config") {
+		t.Error("missing shared object 'model_config' in contracts")
+	}
+	if !strings.Contains(result, "Shared with acquire") {
+		t.Error("missing other coordinate name in contracts")
+	}
+}
+
+func TestFormatDelegationBrief_NoCouplings(t *testing.T) {
+	doc := buildTestDoc()
+
+	result := FormatDelegationBrief(doc, 0, nil)
+
+	// Should still have Context, Scope, Done Criteria — just no Interface Contracts
+	if !strings.Contains(result, "## Context") {
+		t.Error("missing Context section without couplings")
+	}
+	if !strings.Contains(result, "## Scope") {
+		t.Error("missing Scope section without couplings")
+	}
+	if !strings.Contains(result, "## Done Criteria") {
+		t.Error("missing Done Criteria section without couplings")
+	}
+	if strings.Contains(result, "## Interface Contracts") {
+		t.Error("should not have Interface Contracts with no couplings")
+	}
+}
+
+func TestFormatDelegationBrief_VerificationInDoneCriteria(t *testing.T) {
+	doc := &RequirementsDoc{
+		Schema: DefaultAggregationSchema(),
+		Metadata: RequirementsMetadata{
+			Name:        "delegation-verify-test",
+			GeneratedAt: "2026-02-27T00:00:00Z",
+		},
+		Coordinates: []CoordinateRequirement{
+			{
+				Name:        "detect",
+				DisplayName: "detect",
+				Mass:        2.0,
+				Damping:     1.5,
+				Items: []RequirementItem{
+					{
+						ID:                   "detect-0",
+						Title:                "haiphen detect scan",
+						AssetType:            string(AssetCLICommand),
+						Tier:                 0,
+						Score:                0.9,
+						VerificationCriteria: "Given valid env, when `haiphen detect scan` executed, then scan_report produced, exit 0",
+					},
+					{
+						ID:        "detect-1",
+						Title:     "POST /v1/detect",
+						AssetType: string(AssetAPIEndpoint),
+						Tier:      1,
+						Score:     0.7,
+						// No verification criteria
+					},
+				},
+			},
+		},
+		Provenance: ProvenanceSummary{CoordinateCount: 1, RequirementCount: 2},
+	}
+
+	result := FormatDelegationBrief(doc, 0, nil)
+
+	// Done Criteria should include the CLI command's verification criteria
+	if !strings.Contains(result, "- [ ] Given valid env") {
+		t.Error("verification criteria not in Done Criteria")
+	}
+	// But NOT the API item (which has no verification criteria)
+	doneSection := result[strings.Index(result, "## Done Criteria"):]
+	if strings.Contains(doneSection, "POST /v1/detect") {
+		t.Error("item without verification should not appear in Done Criteria")
+	}
+}
+
+func TestDelegationSchema_Lookup(t *testing.T) {
+	schema := LookupSchema("delegation")
+	if schema.Name != "delegation" {
+		t.Errorf("expected delegation schema, got %q", schema.Name)
+	}
+	// Verify the pruning config
+	reqCfg := schema.Levels[LevelRequirement]
+	if reqCfg.MaxItems != 30 {
+		t.Errorf("expected MaxItems=30, got %d", reqCfg.MaxItems)
+	}
+	if reqCfg.PruneThreshold != 0.60 {
+		t.Errorf("expected PruneThreshold=0.60, got %f", reqCfg.PruneThreshold)
+	}
+}
+
+// ---- Stage 3: Phase Enrichment Tests ----
+
+func TestClassifyPhase_FourPhases(t *testing.T) {
+	forces := map[string]float64{"detect": 5.0, "acquire": 3.0}
+	doc := buildTestDoc()
+
+	// Phase 0 of 4 → explore
+	pt, g := classifyPhase(0, 4, forces, doc)
+	if pt != "explore" {
+		t.Errorf("phase 0/4: expected explore, got %q", pt)
+	}
+	if g == "" {
+		t.Error("phase 0/4: expected non-empty guidance")
+	}
+
+	// Phase 1 of 4 → plan (1 <= 4/3 = 1)
+	pt, g = classifyPhase(1, 4, forces, doc)
+	if pt != "plan" {
+		t.Errorf("phase 1/4: expected plan, got %q", pt)
+	}
+
+	// Phase 2 of 4 → implement
+	pt, _ = classifyPhase(2, 4, forces, doc)
+	if pt != "implement" {
+		t.Errorf("phase 2/4: expected implement, got %q", pt)
+	}
+
+	// Phase 3 of 4 → verify
+	pt, g = classifyPhase(3, 4, forces, doc)
+	if pt != "verify" {
+		t.Errorf("phase 3/4: expected verify, got %q", pt)
+	}
+	if g == "" {
+		t.Error("phase 3/4: expected non-empty guidance")
+	}
+}
+
+func TestClassifyPhase_SinglePhase(t *testing.T) {
+	pt, _ := classifyPhase(0, 1, nil, nil)
+	if pt != "implement" {
+		t.Errorf("single phase: expected implement, got %q", pt)
+	}
+}
+
+func TestClassifyPhase_TwoPhases(t *testing.T) {
+	forces := map[string]float64{"detect": 5.0}
+
+	pt0, _ := classifyPhase(0, 2, forces, nil)
+	if pt0 != "explore" {
+		t.Errorf("phase 0/2: expected explore, got %q", pt0)
+	}
+
+	pt1, _ := classifyPhase(1, 2, forces, nil)
+	if pt1 != "verify" {
+		t.Errorf("phase 1/2: expected verify, got %q", pt1)
+	}
+}
+
+func TestWritePhases_CognitiveMode(t *testing.T) {
+	doc := buildTestDoc()
+	doc.Phases = []PhaseRequirement{
+		{
+			Phase:     0,
+			TimeRange: [2]float64{0.0, 0.3},
+			PhaseType: "explore",
+			Guidance:  "Investigate detect, acquire.",
+			Coordinates: []PhaseCoordinate{
+				{Name: "deliver", Start: 0.0, End: 0.3, Delta: 0.3, Force: 8.0, ItemCount: 10},
+			},
+		},
+	}
+
+	result := FormatRequirementsMarkdown(doc)
+
+	if !strings.Contains(result, "**Mode**: Explore") {
+		t.Error("missing cognitive mode in phase rendering")
+	}
+	if !strings.Contains(result, "> Investigate detect, acquire.") {
+		t.Error("missing guidance blockquote in phase rendering")
+	}
+}

@@ -266,6 +266,11 @@ func writeRequirementItems(b *strings.Builder, items []RequirementItem) {
 				fmt.Fprintf(b, "  - **Acceptance**: %s\n", item.AcceptanceCriteria)
 			}
 
+			// Verification criteria
+			if item.VerificationCriteria != "" {
+				fmt.Fprintf(b, "  - **Verify**: %s\n", item.VerificationCriteria)
+			}
+
 			// Provenance inline (compact)
 			writeInlineProvenance(b, &item.Provenance)
 		}
@@ -347,6 +352,13 @@ func writePhases(b *strings.Builder, doc *RequirementsDoc) {
 			fmt.Fprintf(b, " (t=%.2f → %.2f)", phase.TimeRange[0], phase.TimeRange[1])
 		}
 		fmt.Fprintf(b, "\n\n")
+
+		if phase.PhaseType != "" {
+			fmt.Fprintf(b, "**Mode**: %s\n\n", capitalizeFirst(phase.PhaseType))
+		}
+		if phase.Guidance != "" {
+			fmt.Fprintf(b, "> %s\n\n", phase.Guidance)
+		}
 
 		if len(phase.Coordinates) == 0 {
 			fmt.Fprintf(b, "**Stabilization** — all workstreams at target.\n\n")

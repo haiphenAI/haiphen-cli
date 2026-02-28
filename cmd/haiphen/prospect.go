@@ -2098,11 +2098,12 @@ func cmdProspectPlan(cfg *config.Config, st store.Store) *cobra.Command {
 		schema   string
 		lens     string
 		mission  string
-		live     bool
-		problem  string
-		solution string
-		entity   string
-		crawlURL string
+		live      bool
+		interview bool
+		problem   string
+		solution  string
+		entity    string
+		crawlURL  string
 	)
 
 	cmd := &cobra.Command{
@@ -2151,6 +2152,16 @@ an investigation ID. Ideal for live client meetings with no API dependency.`,
 					return fmt.Errorf("problem description is required")
 				}
 
+				// Interview loop: structured discovery of constraints, edge cases, stakeholders
+				var interviewConstraints, interviewEdgeCases, interviewStakeholders []string
+				if interview {
+					var iErr error
+					interviewConstraints, interviewEdgeCases, interviewStakeholders, iErr = runInterviewLoop(entity, problem, solution)
+					if iErr != nil {
+						return fmt.Errorf("interview: %w", iErr)
+					}
+				}
+
 				// Crawl URL for entity context enrichment
 				var crawledBody string
 				if crawlURL != "" {
@@ -2183,6 +2194,13 @@ an investigation ID. Ideal for live client meetings with no API dependency.`,
 				ctx = planner.ProspectContextFromText(entity, problem, solution, services, lens)
 				if crawledBody != "" {
 					ctx.CrawledText = crawledBody
+				}
+
+				// Attach interview results to context
+				if interview {
+					ctx.Constraints = interviewConstraints
+					ctx.EdgeCases = interviewEdgeCases
+					ctx.Stakeholders = interviewStakeholders
 				}
 
 				fmt.Printf("Matched %d services from text\n", len(ctx.ServiceScores))
@@ -2315,7 +2333,69 @@ an investigation ID. Ideal for live client meetings with no API dependency.`,
 	cmd.Flags().StringVar(&solution, "solution", "", "Solution description (used with --live)")
 	cmd.Flags().StringVar(&entity, "entity", "", "Entity/company name for report context (used with --live)")
 	cmd.Flags().StringVar(&crawlURL, "crawl", "", "URL to crawl for entity context enrichment (used with --live)")
+	cmd.Flags().BoolVar(&interview, "interview", false, "Run structured interview loop before pipeline (used with --live)")
 	return cmd
+}
+
+// runInterviewLoop runs a structured TUI interview to surface constraints,
+// edge cases, and stakeholders. All loops terminate on empty input.
+func runInterviewLoop(entity, problem, solution string) (constraints, edgeCases, stakeholders []string, err error) {
+	fmt.Printf("\n--- Interview: %s ---\n", entity)
+	fmt.Printf("Problem: %s\n", problem)
+	if solution != "" {
+		fmt.Printf("Solution: %s\n", solution)
+	}
+	fmt.Println()
+
+	// 1. Sub-problems / constraints
+	categories := []string{"Regulatory", "Scale", "Timeline", "Budget", "Security", "Done"}
+	for {
+		idx, sErr := tui.Select("Constraint category:", categories)
+		if sErr != nil {
+			return nil, nil, nil, sErr
+		}
+		if idx == len(categories)-1 { // "Done"
+			break
+		}
+		detail, tErr := tui.TextInput(fmt.Sprintf("  %s constraint detail: ", categories[idx]))
+		if tErr != nil {
+			return nil, nil, nil, tErr
+		}
+		if detail == "" {
+			break
+		}
+		constraints = append(constraints, fmt.Sprintf("[%s] %s", categories[idx], detail))
+	}
+
+	// 2. Edge cases
+	fmt.Println("\nEdge cases — describe failure scenarios (empty to stop):")
+	for {
+		edge, eErr := tui.TextInput("  Failure scenario: ")
+		if eErr != nil {
+			return nil, nil, nil, eErr
+		}
+		if edge == "" {
+			break
+		}
+		edgeCases = append(edgeCases, edge)
+	}
+
+	// 3. Integrations / stakeholders
+	fmt.Println("\nExisting systems and stakeholders (empty to stop):")
+	for {
+		integration, iErr := tui.TextInput("  System/stakeholder: ")
+		if iErr != nil {
+			return nil, nil, nil, iErr
+		}
+		if integration == "" {
+			break
+		}
+		stakeholders = append(stakeholders, integration)
+	}
+
+	fmt.Printf("\nInterview captured: %d constraints, %d edge cases, %d stakeholders\n\n",
+		len(constraints), len(edgeCases), len(stakeholders))
+	return constraints, edgeCases, stakeholders, nil
 }
 
 // runPlanPipeline runs the lagrangian planner and writes output artifacts.

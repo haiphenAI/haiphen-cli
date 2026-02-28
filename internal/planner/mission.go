@@ -168,13 +168,43 @@ func MissionToTriples(services []MissionService, lens string) (*TripleSet, map[s
 		// Select lens-specific integration data
 		var integration MissionIntegration
 		var installSnippet string
+		var lensData MissionLens
 		switch lens {
 		case "finance":
 			integration = svc.Integration.Finance
 			installSnippet = svc.Installation.Finance.Local.Snippet
+			lensData = svc.Finance
 		default:
 			integration = svc.Integration.Tech
 			installSnippet = svc.Installation.Tech.Local.Snippet
+			lensData = svc.Tech
+		}
+
+		// Extract triples from intro problem + solution + steps
+		introText := lensData.Problem + "\n" + lensData.Solution
+		for _, step := range lensData.Steps {
+			introText += "\n" + step.Desc
+		}
+		if strings.TrimSpace(introText) != "" {
+			introTriples := ExtractTriples(introText, svc.Key)
+			for i := range introTriples.Triples {
+				introTriples.Triples[i].Evidence = "[intro:" + svc.Key + "] " + introTriples.Triples[i].Evidence
+			}
+			for _, t := range introTriples.Triples {
+				key := metadataKey(t)
+				if _, exists := metadata[key]; !exists {
+					metadata[key] = &UseCaseMeta{
+						Service:       svc.Key,
+						Title:         lensData.Name + " (Intro)",
+						Problem:       lensData.Problem,
+						Solution:      lensData.Solution,
+						CLISnippet:    installSnippet,
+						APISnippet:    integration.API,
+						WebhookEvents: integration.WebhookEvents,
+					}
+				}
+			}
+			merged.Triples = append(merged.Triples, introTriples.Triples...)
 		}
 
 		for _, uc := range usecases {

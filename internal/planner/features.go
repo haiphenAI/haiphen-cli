@@ -76,11 +76,38 @@ func BuildCorpus(services []MissionService, lens string) *Corpus {
 
 	for _, svc := range services {
 		var useCases []MissionUseCase
+		var lensData MissionLens
 		switch lens {
 		case "finance":
 			useCases = svc.UseCases.Finance
+			lensData = svc.Finance
 		default:
 			useCases = svc.UseCases.Tech
+			lensData = svc.Tech
+		}
+
+		// Add intro text (Problem + Solution + Steps) as a TF-IDF document
+		introText := lensData.Problem + " " + lensData.Solution
+		for _, step := range lensData.Steps {
+			introText += " " + step.Desc
+		}
+		introTokens := tokenize(introText)
+		if len(introTokens) > 0 {
+			rawTF := make(map[string]int)
+			for _, t := range introTokens {
+				rawTF[t]++
+			}
+			nTokens := float64(len(introTokens))
+			termFreq := make(map[string]float64, len(rawTF))
+			for term, count := range rawTF {
+				termFreq[term] = float64(count) / nTokens
+			}
+			docs = append(docs, Document{
+				Service:  svc.Key,
+				UCTitle:  lensData.Name + " (Intro)",
+				TermFreq: termFreq,
+				RawText:  introText,
+			})
 		}
 
 		for _, uc := range useCases {

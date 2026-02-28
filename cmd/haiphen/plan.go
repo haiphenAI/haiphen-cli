@@ -558,6 +558,7 @@ func cmdPlanRequirements(cfg *config.Config, st store.Store) *cobra.Command {
 		schemaOnly     bool
 		formatFlag     string
 		splitDir       string
+		delegation     bool
 	)
 
 	cmd := &cobra.Command{
@@ -575,6 +576,16 @@ and produces a structured RequirementsDoc JSON with:
 The output schema is designed for downstream consumption by agent SDKs and CI/CD pipelines.`,
 		Annotations: map[string]string{"tier": "free"},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Delegation implies split; default schema to delegation when not explicit
+			if delegation {
+				if splitDir == "" {
+					splitDir = "delegation_output"
+				}
+				if !cmd.Flags().Changed("schema") {
+					schemaName = "delegation"
+				}
+			}
+
 			schema := planner.LookupSchema(schemaName)
 
 			// Schema-only mode: just output the schema definition
@@ -650,9 +661,14 @@ The output schema is designed for downstream consumption by agent SDKs and CI/CD
 				}
 				fmt.Fprintf(os.Stderr, "Written: %s\n", archPath)
 
-				// Write per-coordinate workstream files
+				// Write per-coordinate workstream files (or delegation briefs)
 				for i, cr := range doc.Coordinates {
-					coordMD := planner.FormatCoordinateMarkdown(doc, i)
+					var coordMD string
+					if delegation {
+						coordMD = planner.FormatDelegationBrief(doc, i, doc.Couplings)
+					} else {
+						coordMD = planner.FormatCoordinateMarkdown(doc, i)
+					}
 					coordPath := filepath.Join(splitDir, cr.Name+".md")
 					if err := os.WriteFile(coordPath, []byte(coordMD), 0644); err != nil {
 						return fmt.Errorf("write %s: %w", coordPath, err)
@@ -760,6 +776,7 @@ The output schema is designed for downstream consumption by agent SDKs and CI/CD
 	cmd.Flags().BoolVar(&schemaOnly, "schema-only", false, "Output schema definition and exit")
 	cmd.Flags().StringVar(&formatFlag, "format", "json", "Output format: json or md")
 	cmd.Flags().StringVar(&splitDir, "split", "", "Write per-coordinate .md files to directory (implies --format md)")
+	cmd.Flags().BoolVar(&delegation, "delegation", false, "Write delegation briefs instead of workstream files (implies --split)")
 	return cmd
 }
 

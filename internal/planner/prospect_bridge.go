@@ -17,6 +17,9 @@ type ProspectContext struct {
 	ServiceScores   map[string]float64 `json:"service_scores"`
 	Requirements    []string           `json:"requirements"`
 	Findings        map[string]string  `json:"findings"`
+	Constraints     []string           `json:"constraints,omitempty"`
+	EdgeCases       []string           `json:"edge_cases,omitempty"`
+	Stakeholders    []string           `json:"stakeholders,omitempty"`
 }
 
 // ProspectToMissionText converts investigation context into mission-like prose
@@ -67,6 +70,33 @@ func ProspectToMissionText(ctx *ProspectContext) string {
 		b.WriteString("Implementation requirements:\n")
 		for _, r := range ctx.Requirements {
 			b.WriteString(fmt.Sprintf("- %s\n", r))
+		}
+		b.WriteString("\n")
+	}
+
+	// Constraints (from interview or structured input)
+	if len(ctx.Constraints) > 0 {
+		b.WriteString("Constraints and sub-problems:\n")
+		for _, c := range ctx.Constraints {
+			b.WriteString(fmt.Sprintf("- %s\n", c))
+		}
+		b.WriteString("\n")
+	}
+
+	// Edge cases (from interview or structured input)
+	if len(ctx.EdgeCases) > 0 {
+		b.WriteString("Edge cases and failure scenarios:\n")
+		for _, e := range ctx.EdgeCases {
+			b.WriteString(fmt.Sprintf("- %s\n", e))
+		}
+		b.WriteString("\n")
+	}
+
+	// Stakeholders and integrations (from interview or structured input)
+	if len(ctx.Stakeholders) > 0 {
+		b.WriteString("Stakeholders and existing integrations:\n")
+		for _, s := range ctx.Stakeholders {
+			b.WriteString(fmt.Sprintf("- %s\n", s))
 		}
 		b.WriteString("\n")
 	}

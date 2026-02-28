@@ -133,6 +133,24 @@ func MinimalAggregationSchema() AggregationSchema {
 	}
 }
 
+// DelegationAggregationSchema returns a schema tuned for agent delegation briefs.
+// Tighter pruning and smaller item caps for context-window-friendly output.
+func DelegationAggregationSchema() AggregationSchema {
+	return AggregationSchema{
+		Name:        "delegation",
+		Description: "Delegation briefs — tight pruning for agent consumption",
+		Version:     "1.0",
+		Levels: map[AggregationLevel]LevelConfig{
+			LevelTriple:      {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelTensor:      {PruneThreshold: 0.95, WeightFloor: 0.0},
+			LevelCoordinate:  {PruneThreshold: 1.0, WeightFloor: 0.0},
+			LevelGraph:       {PruneThreshold: 0.60, WeightFloor: 0.25},
+			LevelTool:        {PruneThreshold: 0.60, WeightFloor: 0.25},
+			LevelRequirement: {PruneThreshold: 0.60, WeightFloor: 0.15, MaxItems: 30},
+		},
+	}
+}
+
 // LookupSchema returns the schema by name, defaulting to "default".
 func LookupSchema(name string) AggregationSchema {
 	switch strings.ToLower(name) {
@@ -140,6 +158,8 @@ func LookupSchema(name string) AggregationSchema {
 		return FinanceAggregationSchema()
 	case "minimal", "mvp":
 		return MinimalAggregationSchema()
+	case "delegation":
+		return DelegationAggregationSchema()
 	default:
 		return DefaultAggregationSchema()
 	}
@@ -530,7 +550,8 @@ type RequirementItem struct {
 	Provenance         ProvenanceChain `json:"provenance"`
 	DependsOn          []string        `json:"depends_on,omitempty"`
 	MVPPath            []string        `json:"mvp_path,omitempty"`            // for products: backward requires chain
-	AcceptanceCriteria string          `json:"acceptance_criteria,omitempty"` // from UseCaseMeta.Problem or derived from graph
+	AcceptanceCriteria     string          `json:"acceptance_criteria,omitempty"`      // from UseCaseMeta.Problem or derived from graph
+	VerificationCriteria   string          `json:"verification_criteria,omitempty"`    // Given/When/Then derived from asset type + I/O
 	Inputs             []ToolParam     `json:"inputs,omitempty"`              // I/O from ToolSpec (CLI parsing, API parsing, or tensor derivation)
 	Outputs            []ToolParam     `json:"outputs,omitempty"`
 	Invocation         string          `json:"invocation,omitempty"`          // execution hint (CLI command, API path, or derived pattern)
@@ -545,6 +566,8 @@ type RequirementItem struct {
 type PhaseRequirement struct {
 	Phase       int                `json:"phase"`
 	TimeRange   [2]float64         `json:"time_range"`
+	PhaseType   string             `json:"phase_type,omitempty"`  // explore, plan, implement, verify
+	Guidance    string             `json:"guidance,omitempty"`
 	Coordinates []PhaseCoordinate  `json:"coordinates"`
 }
 
@@ -753,6 +776,10 @@ func BuildRequirementsDoc(result *PlanResult, schema AggregationSchema) *Require
 					sort.Strings(item.IntegrationObjects)
 				}
 
+				// Verification criteria (derives from asset type + I/O + invocation)
+				// Must run AFTER AcceptanceCriteria, Solution, and IntegrationObjects are set.
+				item.VerificationCriteria = deriveVerificationCriteria(&item, &ts, result.UseCaseMetadata)
+
 				// Effort signal from coordinate mass + solver trajectory peak force
 				if sf.AssetType == AssetUseCase {
 					es := &EffortSignal{Mass: coord.Mass}
@@ -947,6 +974,110 @@ func TrajectoryResultToData(tr *TrajectoryResult, coords []CoordinateSpec) Traje
 	return td
 }
 
+// classifyPhase assigns a cognitive mode (explore/plan/implement/verify) and
+// actionable guidance string to a solver phase based on its position and forces.
+func classifyPhase(phaseIdx, totalPhases int, forces map[string]float64, doc *RequirementsDoc) (phaseType, guidance string) {
+	if totalPhases <= 0 {
+		return "implement", ""
+	}
+
+	// Collect high-force coordinate names and coupling info for guidance
+	var highForceCoords []string
+	for name, f := range forces {
+		if f > 0 {
+			highForceCoords = append(highForceCoords, name)
+		}
+	}
+
+	// Collect shared objects from couplings for this doc
+	var sharedObjs []string
+	if doc != nil {
+		seen := make(map[string]bool)
+		for _, c := range doc.Couplings {
+			for _, obj := range c.SharedObjects {
+				if !seen[obj] {
+					seen[obj] = true
+					sharedObjs = append(sharedObjs, obj)
+				}
+			}
+		}
+	}
+
+	// Count total items with verification criteria
+	verifiedCount := 0
+	totalItems := 0
+	if doc != nil {
+		for _, cr := range doc.Coordinates {
+			totalItems += len(cr.Items)
+			for _, item := range cr.Items {
+				if item.VerificationCriteria != "" {
+					verifiedCount++
+				}
+			}
+		}
+	}
+
+	switch {
+	case totalPhases == 1:
+		return "implement", fmt.Sprintf("Build %d items.", totalItems)
+
+	case totalPhases == 2 && phaseIdx == 0:
+		g := "Explore and design."
+		if len(highForceCoords) > 0 {
+			top := highForceCoords
+			if len(top) > 2 {
+				top = top[:2]
+			}
+			g = fmt.Sprintf("Investigate %s.", strings.Join(top, ", "))
+		}
+		return "explore", g
+
+	case totalPhases == 2 && phaseIdx == 1:
+		g := fmt.Sprintf("Validate %d items with verification criteria.", verifiedCount)
+		return "verify", g
+
+	case phaseIdx == 0:
+		g := "Explore and investigate."
+		if len(highForceCoords) > 0 {
+			top := highForceCoords
+			if len(top) > 2 {
+				top = top[:2]
+			}
+			g = fmt.Sprintf("Investigate %s.", strings.Join(top, ", "))
+			if len(sharedObjs) > 0 {
+				g += fmt.Sprintf(" Key decisions: %s.", strings.Join(sharedObjs, ", "))
+			}
+		}
+		return "explore", g
+
+	case phaseIdx == totalPhases-1:
+		g := fmt.Sprintf("Validate %d items with verification criteria.", verifiedCount)
+		if len(sharedObjs) > 0 {
+			g += fmt.Sprintf(" Integration: %s.", strings.Join(sharedObjs, ", "))
+		}
+		return "verify", g
+
+	case phaseIdx <= totalPhases/3:
+		g := "Design interfaces between coupled coordinates."
+		if len(sharedObjs) > 0 {
+			g = fmt.Sprintf("Design interfaces. Resolve: %s.", strings.Join(sharedObjs, ", "))
+		}
+		return "plan", g
+
+	default:
+		g := fmt.Sprintf("Build %d items. Start with tier 0-1 primitives.", totalItems)
+		return "implement", g
+	}
+}
+
+// capitalizeFirst returns the string with its first letter uppercased.
+func capitalizeFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
 // InjectTrajectory populates the Phases field of a RequirementsDoc from
 // solver trajectory data. Also sets TotalAction in metadata.
 func InjectTrajectory(doc *RequirementsDoc, traj TrajectoryData) {
@@ -982,6 +1113,7 @@ func InjectTrajectory(doc *RequirementsDoc, traj TrajectoryData) {
 			phase.Coordinates = append(phase.Coordinates, pc)
 		}
 
+		phase.PhaseType, phase.Guidance = classifyPhase(tp.Phase, len(traj.Phases), tp.Forces, doc)
 		doc.Phases = append(doc.Phases, phase)
 	}
 }
@@ -1222,6 +1354,107 @@ func deriveFeatureAcceptance(sf *ScoredFeature, fg *FeatureGraph, ucMeta map[str
 		return ""
 	}
 	return "Enables: " + strings.Join(dependents, "; ")
+}
+
+// deriveVerificationCriteria generates a testable Given/When/Then string
+// for a requirement item based on its asset type, I/O, and invocation data.
+// Returns "" when insufficient data would produce a garbled template.
+func deriveVerificationCriteria(item *RequirementItem, ts *ToolSpec, ucMeta map[string]*UseCaseMeta) string {
+	switch AssetType(item.AssetType) {
+	case AssetCLICommand:
+		if ts == nil || ts.Invocation == "" {
+			return ""
+		}
+		inputNames := paramNames(item.Inputs)
+		outputNames := paramNames(item.Outputs)
+		given := "valid environment"
+		if inputNames != "" {
+			given = inputNames
+		}
+		then := "exit 0"
+		if outputNames != "" {
+			then = outputNames + " produced, exit 0"
+		}
+		return fmt.Sprintf("Given %s, when `%s` executed, then %s", given, ts.Invocation, then)
+
+	case AssetAPIEndpoint:
+		if ts == nil || ts.Invocation == "" {
+			return ""
+		}
+		inputNames := paramNames(item.Inputs)
+		outputNames := paramNames(item.Outputs)
+		given := "authenticated request"
+		if inputNames != "" {
+			given = inputNames
+		}
+		then := "HTTP 200"
+		if outputNames != "" {
+			then = "response contains " + outputNames
+		}
+		return fmt.Sprintf("Given %s, when %s called, then %s", given, ts.Invocation, then)
+
+	case AssetWebhookEvent:
+		if ts == nil || ts.Invocation == "" {
+			return ""
+		}
+		outputNames := paramNames(item.Outputs)
+		then := "event processed"
+		if outputNames != "" {
+			then = outputNames + " emitted"
+		}
+		return fmt.Sprintf("Given event trigger, when %s fires, then %s", ts.Invocation, then)
+
+	case AssetUseCase:
+		// Use IntegrationObjects + Solution if available
+		if len(item.IntegrationObjects) > 0 {
+			objs := strings.Join(item.IntegrationObjects, ", ")
+			problem := item.AcceptanceCriteria
+			if problem == "" {
+				problem = item.Title
+			}
+			sol := item.Solution
+			if sol == "" {
+				sol = "solution"
+			}
+			return fmt.Sprintf("Given %s, when %s applied, then %s flow correctly", problem, sol, objs)
+		}
+		// Fallback: use AcceptanceCriteria + Solution when no coupling objects
+		if item.AcceptanceCriteria != "" && item.Solution != "" {
+			return fmt.Sprintf("Given %s, when %s applied, then acceptance criteria satisfied",
+				item.AcceptanceCriteria, item.Solution)
+		}
+		return ""
+
+	case AssetFeature, AssetStep:
+		if item.AcceptanceCriteria == "" && len(item.Inputs) == 0 {
+			return ""
+		}
+		inputNames := paramNames(item.Inputs)
+		given := "system ready"
+		if inputNames != "" {
+			given = inputNames
+		}
+		then := "feature operational"
+		if item.AcceptanceCriteria != "" {
+			then = item.AcceptanceCriteria + " holds"
+		}
+		return fmt.Sprintf("Given %s, when feature activated, then %s", given, then)
+
+	default:
+		return ""
+	}
+}
+
+// paramNames returns a comma-separated list of parameter names, or "".
+func paramNames(params []ToolParam) string {
+	if len(params) == 0 {
+		return ""
+	}
+	var names []string
+	for _, p := range params {
+		names = append(names, p.Name)
+	}
+	return strings.Join(names, ", ")
 }
 
 // invocationPatterns maps verb categories to execution pattern descriptions.
